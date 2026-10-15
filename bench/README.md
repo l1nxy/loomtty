@@ -31,7 +31,12 @@ specific builds. All other options are listed by `--help`. The output directory
 must be new/empty, so previous runs cannot accidentally be reused as new results.
 No Python packages or root permissions are required by the benchmark runner.
 
-Latest comparison: [four terminals, three valid launches each (中文)](results/macos-comparison-2026-09-30/summary.zh-CN.md),
+Latest rerun: [2026-10-01, four terminals, three valid launches each (中文)](results/macos-comparison-2026-10-01/summary.zh-CN.md),
+with [all metrics](results/macos-comparison-2026-10-01/report.md), raw data, logs,
+and script snapshots. Current native loomtty used `--loom-width 600 --loom-height 400`
+on the measured 1× display. Probe again before reusing older window calibrations.
+
+Previous comparison: [2026-09-30, four terminals (中文)](results/macos-comparison-2026-09-30/summary.zh-CN.md),
 with [all metrics](results/macos-comparison-2026-09-30/report.md), raw data and logs.
 This report preserves startup/build-interference failures and identifies the
 supplemental runs. Read the Kitty latency/visibility caveat before comparing CPU.
@@ -148,6 +153,18 @@ config, logs, worker handshakes and phase files for troubleshooting. Machine,
 versions, binary hashes, Git revision/dirty state, power and thermal status are
 captured. Paths in raw results may identify the local checkout/user; inspect
 before publishing them. `bench/results/` may hold selected checked-in reports.
+
+`python3 bench/verify_macos_cpu_clock.py` cross-checks the libproc CPU clock
+against a child process's independent `time.process_time()` for busy and sleeping
+workloads. It does not validate GUI repeatability.
+
+Each phase also records optional per-process `hardware_counters` (instructions
+and cycles) from the public `rusage_info_v4` API. These are sampled immediately
+outside the CPU/memory sampling interval, so their boundaries differ slightly.
+Unsupported, unavailable, or non-monotonic counters are `null`, not zero.
+They help distinguish changes in instruction volume from changes in CPU time,
+but fewer instructions do not by themselves prove lower CPU usage, energy, or
+latency. No CPU frequency/core-placement inference is made from these counters.
 
 ### Primary references
 

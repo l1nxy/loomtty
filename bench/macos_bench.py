@@ -23,7 +23,7 @@ import sys
 import time
 import traceback
 
-from terminal_workload import BULK, save_json
+from terminal_workload import BULK, save_json, shared_clock_ns
 
 ROOT = Path(__file__).resolve().parents[1]
 APPS = {
@@ -45,6 +45,20 @@ class RUsage(ctypes.Structure):
         (field, ctypes.c_uint64) for field in (
             "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins",
             "wired_size", "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime")]
+
+
+class RUsageV4(ctypes.Structure):
+    # Public SDK sys/resource.h, rusage_info_v4. Keep the complete ABI layout.
+    _fields_ = RUsage._fields_ + [
+        (field, ctypes.c_uint64) for field in (
+            "child_user_time", "child_system_time", "child_pkg_idle_wkups",
+            "child_interrupt_wkups", "child_pageins", "child_elapsed_abstime",
+            "diskio_bytesread", "diskio_byteswritten", "cpu_time_qos_default",
+            "cpu_time_qos_maintenance", "cpu_time_qos_background", "cpu_time_qos_utility",
+            "cpu_time_qos_legacy", "cpu_time_qos_user_initiated", "cpu_time_qos_user_interactive",
+            "billed_system_time", "serviced_system_time", "logical_writes",
+            "lifetime_max_phys_footprint", "instructions", "cycles", "billed_energy",
+            "serviced_energy", "interval_max_phys_footprint", "runnable_time")]
 
 
 class Process:
@@ -75,6 +89,18 @@ class Process:
         return dict(identity=identity, cpu_seconds=(data.user_time + data.system_time) * self.seconds_per_tick,
                     rss_mib=data.resident_size / MIB, footprint_mib=data.phys_footprint / MIB,
                     wakeups=data.pkg_idle_wkups + data.interrupt_wkups)
+
+    def counters(self):
+        """Optional process hardware counts; absence is not zero work."""
+        data = RUsageV4()
+        if self.lib.proc_pid_rusage(self.pid, 4, ctypes.byref(data)):
+            self.read()  # Still reject an exited/reused process.
+            return None
+        if data.proc_exit_abstime or data.proc_start_abstime != self.identity:
+            raise ProcessLookupError(f"PID {self.pid} exited or was reused")
+        if not data.instructions or not data.cycles:
+            return None
+        return dict(instructions=data.instructions, cycles=data.cycles)
 
     def stop(self):
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -221,7 +247,8 @@ background_opacity 1.0
 '''
         suffix = "conf"
     else:
-        config = f'''font-family = Menlo
+        config = f'''title = loom benchmark [{directory.name}]
+font-family = Menlo
 font-size = 10
 font-feature = -liga
 font-feature = -calt
@@ -251,6 +278,7 @@ macos-titlebar-style = native
 
 def measure_phase(directory, processes, sequence, command, timeout):
     check_build_interference()
+    counters_before = {p.label: p.counters() for p in processes}
     before = snapshot(processes)
     start = time.monotonic()
     save_json(directory / "command.json", {"id": sequence, **command})
@@ -265,6 +293,7 @@ def measure_phase(directory, processes, sequence, command, timeout):
         samples.append(snapshot(processes))
     elapsed = time.monotonic() - start
     after = snapshot(processes)
+    counters_after = {p.label: p.counters() for p in processes}
     samples.append(after)
     check_build_interference()
     result = json.loads(path.read_text())
@@ -281,6 +310,10 @@ def measure_phase(directory, processes, sequence, command, timeout):
             "end_footprint_mib": after["components"][p.label]["footprint_mib"],
         } for p in processes},
     )
+    for label, component in result["resources"]["components"].items():
+        first, last = counters_before[label], counters_after[label]
+        valid = first is not None and last is not None and all(last[k] >= first[k] for k in first)
+        component["hardware_counters"] = {k: last[k] - first[k] for k in first} if valid else None
     return result
 
 
@@ -291,6 +324,8 @@ def run_one(app, round_index, directory, args):
         sys.executable, str(ROOT / "bench/terminal_workload.py"), str(directory)]) + "\n")
     wrapper.chmod(0o700)
     spec = dict(columns=args.columns, rows=args.rows, bytes=int(args.mib * MIB), worker_timeout=1800)
+    if getattr(args, "vtebench", None):
+        spec["vtebench"] = str(args.vtebench)
     save_json(directory / "spec.json", spec)
     config = write_config(app, directory, args, wrapper)
     env = dict(os.environ, LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
@@ -300,7 +335,7 @@ def run_one(app, round_index, directory, args):
     result = dict(app=app, round=round_index, phases=phase_results, config=config.read_text())
     log = (directory / "terminal.log").open("w")
     try:
-        start = time.monotonic_ns()
+        start = shared_clock_ns()
         if app == "loomtty":
             runtime = directory / "tmp"
             runtime.mkdir()
@@ -323,9 +358,11 @@ def run_one(app, round_index, directory, args):
             command = [str(APPS[app]),
                        "--config-default-files=false", f"--config-file={config}", "-e", str(wrapper)]
         elif app == "kitty":
-            command = [str(APPS[app]), "--config", str(config), str(wrapper)]
+            command = [str(APPS[app]), "--title", f"loom benchmark [{directory.name}]",
+                       "--config", str(config), str(wrapper)]
         else:
-            command = [str(APPS[app]), "--config-file", str(config), "-e", str(wrapper)]
+            command = [str(APPS[app]), "--title", f"loom benchmark [{directory.name}]",
+                       "--config-file", str(config), "-e", str(wrapper)]
         child = subprocess.Popen(command, env=env, stdout=log, stderr=log)
         children.append(child)
         if app != "ghostty":
@@ -334,11 +371,16 @@ def run_one(app, round_index, directory, args):
         worker_process = Process(ready["pid"], "worker")
         if app == "ghostty":
             processes.append(Process(terminal_ancestor(ready["pid"], APPS[app]), app))
-        result.update(ready=ready, startup_ms=(ready["ready_ns"] - start) / 1e6,
+        result.update(ready=ready, startup_clock="system-wide monotonic nanoseconds",
+                      startup_ms=(ready["ready_ns"] - start) / 1e6,
                       processes={p.label: p.pid for p in processes})
         if (ready["columns"], ready["rows"]) != (args.columns, args.rows):
             raise RuntimeError(f"{app} grid is {ready['columns']}x{ready['rows']}; expected {args.columns}x{args.rows}")
         wait_file(directory / "prepared.json")
+        if getattr(args, "confirm_visible", False):
+            save_json(directory / "needs-visibility.json", dict(app=app, processes=result["processes"]))
+            print(f"  WAITING FOR VISIBLE WINDOW: {directory}", flush=True)
+            result["visibility_confirmation"] = wait_file(directory / "visible.json", timeout=300)
         time.sleep(1)
         if args.probe:
             result["probe"] = snapshot(processes)
@@ -351,6 +393,14 @@ def run_one(app, round_index, directory, args):
         commands += [{"name": name, "samples": args.latency_samples} for name in ("latency", "loaded_latency")]
         commands += [{"name": name, "frames": args.frames, "hz": 60} for name in ("tui_full", "tui_partial")]
         commands += [{"name": "scrollback"}, {"name": "idle", "seconds": args.idle_seconds, "label": "post_idle"}]
+        if getattr(args, "vtebench", None):
+            manifest = json.loads((directory / "vtebench/manifest.json").read_text())
+            result["vtebench_manifest"] = manifest
+            commands += [dict(name="vtebench/" + benchmark["name"], benchmark=benchmark,
+                              directory=str(directory), binary=str(args.vtebench / "target/release/vtebench"),
+                              min_bytes=16 * MIB, max_secs=args.vtebench_seconds,
+                              output_mode=args.vtebench_output_mode)
+                         for benchmark in manifest]
         for sequence, command in enumerate(commands):
             phase = measure_phase(directory, processes, sequence, command, args.timeout)
             phase["name"] = command.get("label", command["name"])
@@ -432,6 +482,13 @@ def report(data, output):
         if name.startswith("tui_"):
             row(f"{name} terminal CPU (%) ↓", lambda r, n=name: phase(r, n)["resources"]["cpu_percent_one_core"], 1)
             row(f"{name} parser deadline misses ↓", lambda r, n=name: phase(r, n)["missed_deadlines"], 0)
+    names = sorted({p["benchmark"] for r in data["runs"] if "error" not in r
+                    for p in r["phases"] if p["name"].startswith("vtebench/")})
+    for name in names:
+        key = "vtebench/" + name
+        row(f"vtebench {name} PTY throughput (MiB/s) ↑", lambda r, n=key: phase(r, n)["mib_per_second"], 1, True)
+        row(f"vtebench {name} CPU ms/MiB ↓", lambda r, n=key: phase(r, n)["resources"]["cpu_seconds"] * 1000 / (phase(r, n)["payload_bytes_written"] / MIB), 3)
+        row(f"vtebench {name} physical footprint (MiB) ↓", lambda r, n=key: phase(r, n)["resources"]["end_footprint_mib"], 1)
     row("Peak sampled RSS (MiB) ↓", lambda r: max(p["resources"]["peak_rss_mib"] for p in r["phases"]), 1)
     row("Peak sampled physical footprint (MiB) ↓", lambda r: max(p["resources"]["peak_footprint_mib"] for p in r["phases"]), 1)
     lines += ["", "## Scope and limitations", "",
@@ -446,6 +503,16 @@ def report(data, output):
               + "No disk cache flushing or system-wide tuning.",
               "- Keep windows visible, connected to power and the machine otherwise idle. Window occlusion, background workloads, thermal state and macOS scheduling can affect results.",
               "", "## Versions", ""]
+    if data.get("vtebench"):
+        lines += [f"- Upstream vtebench: `{data['vtebench']['commit']}`; binary SHA-256 `{data['vtebench']['binary_sha256']}`",
+                  "- vtebench is unmodified; BSD ps tty padding is trimmed only while generating payloads. All payload/setup bytes are hashed and frozen before measurement.",
+                  "- Official timing measures blocked PTY writes with millisecond truncation, not parser completion or displayed FPS. It uses 16 MiB minimum samples, one warmup, and the configured time limit.",
+                  "- CPU ms/MiB includes setup, warmup and drain/settling; its denominator counts payload bytes including warmup, excluding small setup/reset/status bytes."]
+        modes = sorted({(p.get("output_mode", {}).get("mode", "raw"),
+                         str(p.get("output_mode", {}).get("flags", "unrecorded")))
+                        for run in data["runs"] for p in run.get("phases", [])
+                        if p["name"].startswith("vtebench/")})
+        lines.append(f"- PTY output modes (mode, flags): {modes}. Missing legacy metadata means raw output, but the exact flags were not recorded. Payload byte counts precede kernel output processing.")
     for app in apps:
         lines.append(f"- {app}: `{data['versions'][app]['text'].splitlines()[0]}`; binary SHA-256 `{data['versions'][app]['sha256']}`")
         if "server_sha256" in data["versions"][app]:
@@ -477,6 +544,11 @@ def argument_parser():
     parser.add_argument("--loom-server", type=Path, default=ROOT / "target/release/loomtty-server")
     parser.add_argument("--loom-width", type=float, help="Logical pixels for grid calibration on a different display")
     parser.add_argument("--loom-height", type=float, help="Logical pixels for grid calibration on a different display")
+    parser.add_argument("--vtebench", type=Path, help="Built upstream alacritty/vtebench checkout; add all default workloads")
+    parser.add_argument("--vtebench-seconds", type=int, default=3, help="Official per-workload sampling duration")
+    parser.add_argument("--vtebench-output-mode", choices=("original", "raw"), default="original",
+                        help="Preserve upstream inherited PTY output flags (default); raw reproduces earlier controlled runs")
+    parser.add_argument("--confirm-visible", action="store_true", help="Wait for visible.json after each launch; see README")
     parser.add_argument("--probe", action="store_true", help="Only verify startup, grid and process ownership")
     return parser
 
@@ -490,6 +562,10 @@ def main():
         parser.error("counts and durations must be positive")
     if not 20 <= args.columns <= 250 or not 5 <= args.rows <= 100:
         parser.error("grid must be within 20..250 columns and 5..100 rows")
+    if args.vtebench:
+        args.vtebench = args.vtebench.expanduser().resolve()
+        if not (args.vtebench / "target/release/vtebench").is_file() or args.vtebench_seconds <= 0:
+            parser.error("build vtebench first and use a positive sampling duration")
     args.output = args.output.expanduser().resolve()
     args.loom, args.loom_server = args.loom.resolve(), args.loom_server.resolve()
     if args.output.exists() and any(args.output.iterdir()):
@@ -516,8 +592,16 @@ def main():
                 versions=versions, git_head=capture(["git", "-C", ROOT, "rev-parse", "HEAD"]),
                 git_status=capture(["git", "-C", ROOT, "status", "--short"]),
                 benchmark_sha256={name: hashlib.sha256((ROOT / "bench" / name).read_bytes()).hexdigest()
-                                  for name in ("macos_bench.py", "terminal_workload.py")}, runs=[])
+                                  for name in ("macos_bench.py", "terminal_workload.py", "vtebench_workload.py")}, runs=[])
+    if args.vtebench:
+        data["vtebench"] = dict(repository="https://github.com/alacritty/vtebench",
+                                commit=capture(["git", "-C", args.vtebench, "rev-parse", "HEAD"]),
+                                status=capture(["git", "-C", args.vtebench, "status", "--short"]),
+                                binary_sha256=hashlib.sha256((args.vtebench / "target/release/vtebench").read_bytes()).hexdigest())
+        if data["vtebench"]["status"]:
+            parser.error("upstream vtebench checkout must be clean")
     save_json(args.output / "results.json", data)
+    expected_manifest = None
     rng = random.Random(args.seed)
     try:
         for round_index in range(args.rounds):
@@ -526,6 +610,14 @@ def main():
             for app in order:
                 print(f"Round {round_index + 1}/{args.rounds}: {app}", flush=True)
                 run = run_one(app, round_index, args.output / f"r{round_index}-{app}", args)
+                if args.vtebench and not args.probe and "error" not in run:
+                    fingerprint = dict(payloads=run["vtebench_manifest"],
+                                       output_modes={p["name"]: p["output_mode"] for p in run["phases"]
+                                                     if p["name"].startswith("vtebench/")})
+                    if expected_manifest is None:
+                        expected_manifest = fingerprint
+                    elif fingerprint != expected_manifest:
+                        run["error"] = "upstream payload bytes/hashes or PTY output flags differ between terminals"
                 data["runs"].append(run)
                 save_json(args.output / "results.json", data)
                 report(data, args.output)

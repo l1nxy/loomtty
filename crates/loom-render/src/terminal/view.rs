@@ -8,10 +8,11 @@ use loom_protocol::message::PackedCell;
 use std::hash::Hasher;
 
 use crate::glyph_cache::GlyphCache;
+use crate::glyph_cache::GlyphInstance;
 use crate::rect::Rect;
 use crate::shaper::TextShaper;
 
-use super::cell::{CellMetrics, CellProps};
+use super::cell::{CellMetrics, CellProps, CellPropsCache, UnderlineStyle};
 use super::color::ColorTable;
 use super::cursor::{cursor_shape_to_protocol, make_cursor_rects};
 use super::decoration::{flush_bg_strip, render_cell, render_cell_decorations};
@@ -19,6 +20,7 @@ use super::glyph::{
     RelativeGlyph, color_glyph_cell_span, constrain_color_glyph_to_cells,
     constrain_wide_text_glyph, emit_glyph, make_relative_glyph,
 };
+use super::instances::{GlyphTransform, RowInstances};
 use super::shaping::{RowLigatureData, precompute_row_shaping, precompute_row_shaping_into};
 
 // ─── Per-row cached data ─────────────────────────────────────────────
@@ -29,6 +31,7 @@ pub struct RowRenderData {
     glyphs: Vec<RelativeGlyph>,
     color_glyphs: Vec<RelativeGlyph>,
     bg_rects: Vec<Rect>,
+    instances: RowInstances,
 }
 
 impl RowRenderData {
@@ -37,6 +40,7 @@ impl RowRenderData {
             glyphs: Vec::with_capacity(cols),
             color_glyphs: Vec::with_capacity((cols / 8).max(2)),
             bg_rects: Vec::with_capacity((cols / 4).max(4)),
+            instances: RowInstances::default(),
         }
     }
 }
@@ -159,6 +163,17 @@ impl<'a> PackedGridContext<'a> {
 }
 
 impl TerminalView {
+    /// Reuse screen-space instances until this row is rebuilt or its placement,
+    /// zoom, dimming, or background changes. The cache follows the row on scroll.
+    pub fn row_instances(
+        &mut self,
+        row: usize,
+        transform: GlyphTransform,
+    ) -> (&[GlyphInstance], &[GlyphInstance]) {
+        let row = &mut self.row_data[row];
+        row.instances.get(&row.glyphs, &row.color_glyphs, transform)
+    }
+
     pub fn row_count(&self) -> usize {
         self.row_data.len()
     }
@@ -477,6 +492,7 @@ fn rebuild_row_render_data(
     row_data.glyphs.clear();
     row_data.color_glyphs.clear();
     row_data.bg_rects.clear();
+    row_data.instances.invalidate();
 
     let glyphs = &mut row_data.glyphs;
     let color_glyphs = &mut row_data.color_glyphs;
@@ -486,6 +502,7 @@ fn rebuild_row_render_data(
     let mut strip_start: usize = 0;
     let mut grapheme_idx = 0usize;
     let mut char_idx = 0usize;
+    let mut props_cache = CellPropsCache::new(grid.colors);
 
     for col in 0..grid.cols as usize {
         let idx = row * grid.cols as usize + col;
@@ -493,7 +510,7 @@ fn rebuild_row_render_data(
             break;
         }
 
-        let Some(props) = CellProps::from_packed_cell_fast(&grid.cells[idx], grid.colors) else {
+        let Some(props) = props_cache.get(&grid.cells[idx]) else {
             continue;
         };
 
@@ -512,7 +529,9 @@ fn rebuild_row_render_data(
             flush_bg_strip(bg_rects, sc, strip_start, col, row, grid.metrics);
         }
 
-        render_cell_decorations(row, col, &props, grid.metrics, bg_rects);
+        if props.underline != UnderlineStyle::None || props.is_strikeout {
+            render_cell_decorations(row, col, &props, grid.metrics, bg_rects);
+        }
 
         if props.is_hidden || props.ch == ' ' || props.ch == '\0' || props.ch.is_control() {
             continue;

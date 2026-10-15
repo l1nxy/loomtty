@@ -6,6 +6,7 @@ Only the Python standard library is needed. No user's shell/profile is loaded.
 """
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import select
+import sys
 import termios
 import time
 import traceback
@@ -21,6 +23,28 @@ import tty
 CSI = b"\x1b["
 CPR = re.compile(rb"\x1b\[(\d+);(\d+)R")
 BULK = ("ascii", "truecolor", "cjk", "emoji", "scroll", "cursor")
+
+
+def shared_clock_ns():
+    """A system-wide epoch for timestamps exchanged between processes.
+
+    Some macOS Python builds offset monotonic() at process initialization.
+    Local durations still work, but subtracting a worker timestamp from the
+    controller's timestamp can produce a negative startup duration.
+    """
+    if sys.platform != "darwin":
+        return time.monotonic_ns()
+    import ctypes
+
+    class Timebase(ctypes.Structure):
+        _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    system.mach_absolute_time.restype = ctypes.c_uint64
+    base = Timebase()
+    if system.mach_timebase_info(ctypes.byref(base)) or not base.denom:
+        raise RuntimeError("cannot determine shared Mach clock timebase")
+    return system.mach_absolute_time() * base.numer // base.denom
 
 
 def save_json(path, value):
@@ -78,6 +102,23 @@ class Terminal:
             termios.tcsetattr(self.fd, termios.TCSANOW, self.original)
             os.close(self.fd)
 
+    @contextmanager
+    def output_mode(self, mode):
+        """Match upstream's inherited output processing without changing DSR input."""
+        if mode not in ("original", "raw"):
+            raise ValueError(f"unknown PTY output mode: {mode}")
+        saved = termios.tcgetattr(self.fd)
+        selected = list(saved)
+        selected[1] = self.original[1] if mode == "original" else 0
+        try:
+            termios.tcsetattr(self.fd, termios.TCSANOW, selected)
+            flags = termios.tcgetattr(self.fd)[1]
+            yield dict(mode=mode, flags=flags,
+                       opost=bool(flags & termios.OPOST),
+                       onlcr=bool(flags & termios.ONLCR))
+        finally:
+            termios.tcsetattr(self.fd, termios.TCSANOW, saved)
+
     def write(self, data):
         view = memoryview(data)
         while view:
@@ -118,6 +159,9 @@ def frame(index, columns, rows, partial=False):
 
 def execute(terminal, command, buffers, columns, rows):
     name = command["name"]
+    if name.startswith("vtebench/"):
+        from vtebench_workload import execute as execute_vtebench
+        return execute_vtebench(terminal, command)
     result = {"name": name}
     terminal.fence()
     if name == "idle":
@@ -193,7 +237,7 @@ def worker(directory):
     try:
         with Terminal() as terminal:
             terminal.fence()
-            ready_ns = time.monotonic_ns()
+            ready_ns = shared_clock_ns()
             # Allow asynchronous initial window -> PTY resize to arrive.
             time.sleep(.75)
             size = os.get_terminal_size(terminal.fd)
@@ -202,6 +246,9 @@ def worker(directory):
                       term=os.environ.get("TERM"), term_program=os.environ.get("TERM_PROGRAM")))
             buffers = {name: payload(name, spec["columns"], spec["rows"], spec["bytes"])
                        for name in BULK}
+            if spec.get("vtebench"):
+                from vtebench_workload import prepare
+                prepare(spec["vtebench"], directory)
             save_json(directory / "prepared.json", {"ok": True})
             previous = -1
             deadline = time.monotonic() + spec["worker_timeout"]

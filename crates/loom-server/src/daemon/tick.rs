@@ -750,6 +750,9 @@ fn build_scrollback_sync(
 
     // Compute the `history_sent` value that snapshot_incremental expects:
     // it will send `history_size - adjusted_sent` rows from the end.
+    // Keep history packing here and wire encoding in the unlocked send phase.
+    // Streaming history into StateEncoder under the server lock saves a packed
+    // copy, but delays concurrent input when resize replaces a large history.
     let mut sync = pane.snapshot_incremental(generation, adjusted_sent);
     sync.scrollback_replace = replace;
     sync

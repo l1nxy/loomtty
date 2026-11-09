@@ -38,15 +38,18 @@ Connect to a `loomtty-server` on another host over an SSH tunnel. See
 [Remote & Predictive Echo](/guide/remote-attach) for the full setup.
 
 ```bash
-loomtty remote <user@host> [session] [--port 7890] [--ssh-port 22]
+loomtty remote <user@host | saved-name> [session] [--port 7890] [--ssh-port 22]
 ```
+
+When `--port` / `--ssh-port` are omitted and the target matches a saved
+`[[remote.hosts]]` entry (by `name` or `host`), that entry's ports are used.
 
 | Argument / flag | Default | Description |
 | --------------- | ------- | ----------- |
-| `<user@host>` | — | SSH target (required). |
+| `<user@host>` | — | SSH target, or the `name` of a saved `[[remote.hosts]]` entry (required). |
 | `[session]` | — | Session to attach to / create on the remote. |
-| `--port <n>` | `7890` | The remote's `[remote] port` (the loopback TCP port the server listens on). |
-| `--ssh-port <n>` | `22` | SSH port for the tunnel. |
+| `--port <n>` | saved host's `port`, else `7890` | The remote's `[remote] port` (the loopback TCP port the server listens on). |
+| `--ssh-port <n>` | saved host's `ssh_port`, else `22` | SSH port for the tunnel. |
 
 ## Configuration
 

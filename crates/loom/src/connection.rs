@@ -159,6 +159,12 @@ impl SshTunnel {
             // shutdown: without this the ssh child would linger until the
             // tokio runtime tears down.
             .kill_on_drop(true);
+        // ssh.exe is a console program: launched from the GUI-subsystem
+        // loomtty-gui.exe (no console to inherit) Windows would pop a new
+        // console window for every tunnel and probe. Its stdio is piped, so
+        // it never needs one.
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");

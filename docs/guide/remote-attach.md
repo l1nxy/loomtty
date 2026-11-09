@@ -64,10 +64,10 @@ Arguments and flags:
 
 | Argument | Default | Meaning |
 | -------- | ------- | ------- |
-| `user@remote-host` | — | SSH target (required). |
+| `user@remote-host` | — | SSH target, or the `name` of a saved `[[remote.hosts]]` entry (required). |
 | `[session]` | — | Session to attach to / create on the remote. |
-| `--port <n>` | `7890` | The remote's `[remote] port`. |
-| `--ssh-port <n>` | `22` | SSH port for the tunnel. |
+| `--port <n>` | saved host's `port`, else `7890` | The remote's `[remote] port`. |
+| `--ssh-port <n>` | saved host's `ssh_port`, else `22` | SSH port for the tunnel. |
 
 ### Option B — saved hosts + the session palette
 
@@ -82,7 +82,8 @@ port = 7890        # the remote's [remote] port
 ssh_port = 22
 ```
 
-Then open the **session palette** with `Alt Shift+p`. loomtty probes each saved
+Then run `loomtty remote devbox` (the entry's `port` / `ssh_port` are used
+unless you pass the flags), or open the **session palette** with `Alt Shift+p`. loomtty probes each saved
 host for its running sessions and lets you pick one to attach to (you can also
 type a host into the connect prompt). See the
 [`[remote]` reference](/reference/configuration#remote).

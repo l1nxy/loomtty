@@ -72,19 +72,21 @@ pub enum Command {
 
     /// Connect to remote server via SSH tunnel
     Remote {
-        /// Host (user@host)
+        /// Host (user@host), or the `name` of a saved `[[remote.hosts]]` entry
         host: String,
 
         /// Session name
         session_name: Option<String>,
 
-        /// Remote TCP port
-        #[arg(long, default_value_t = loom_protocol::transport::DEFAULT_REMOTE_PORT)]
-        port: u16,
+        /// Remote TCP port (default: the matching `[[remote.hosts]]` entry's
+        /// port, else 7890)
+        #[arg(long)]
+        port: Option<u16>,
 
-        /// SSH port
-        #[arg(long, default_value_t = 22)]
-        ssh_port: u16,
+        /// SSH port (default: the matching `[[remote.hosts]]` entry's
+        /// ssh_port, else 22)
+        #[arg(long)]
+        ssh_port: Option<u16>,
     },
 
     /// IPC commands for scripting
@@ -380,8 +382,8 @@ pub enum CliCommand {
     Remote {
         host: String,
         session_name: Option<String>,
-        port: u16,
-        ssh_port: u16,
+        port: Option<u16>,
+        ssh_port: Option<u16>,
     },
     Msg {
         subcommand: MsgSubcommand,

@@ -221,6 +221,14 @@ pub fn run(cli: CliCommand) -> Result<()> {
         ssh_port,
     } = cli
     {
+        let mut config = LoomConfig::load()?;
+        sanitize_remote_hosts(&mut config);
+        // Unspecified --port / --ssh-port come from the matching saved host,
+        // so `loomtty remote <name>` or `loomtty remote user@host` honours
+        // `[[remote.hosts]]` instead of silently dialing the default port.
+        let (host, port, ssh_port) =
+            resolve_remote_target(&config.remote.hosts, host, port, ssh_port);
+
         if let Err(e) = remote_validate::validate_fields(&host, port, ssh_port) {
             eprintln!("error: invalid remote target: {e}");
             std::process::exit(2);
@@ -241,8 +249,6 @@ pub fn run(cli: CliCommand) -> Result<()> {
             }
         });
 
-        let mut config = LoomConfig::load()?;
-        sanitize_remote_hosts(&mut config);
         log::info!(
             "config: font={} size={}, remote={}:{}, session={}",
             config.font.family,
@@ -319,6 +325,35 @@ fn sanitize_remote_hosts(config: &mut LoomConfig) {
             }
         }
     });
+}
+
+/// Resolve a `loomtty remote` target against the saved `[[remote.hosts]]`.
+///
+/// `host` may be a saved entry's `name` (replaced by its `host`) or an SSH
+/// target matching an entry's `host`. Explicit `--port` / `--ssh-port` always
+/// win; otherwise the matched entry's values are used, else the defaults.
+fn resolve_remote_target(
+    hosts: &[loom_config::schema::RemoteHostConfig],
+    host: String,
+    port: Option<u16>,
+    ssh_port: Option<u16>,
+) -> (String, u16, u16) {
+    let saved = hosts
+        .iter()
+        .find(|h| h.name == host)
+        .or_else(|| hosts.iter().find(|h| h.host == host));
+    match saved {
+        Some(h) => (
+            h.host.clone(),
+            port.unwrap_or(h.port),
+            ssh_port.unwrap_or(h.ssh_port),
+        ),
+        None => (
+            host,
+            port.unwrap_or(loom_protocol::transport::DEFAULT_REMOTE_PORT),
+            ssh_port.unwrap_or(22),
+        ),
+    }
 }
 
 fn resolve_session_launch(cli: CliCommand) -> SessionLaunchChoice {
@@ -461,6 +496,54 @@ fn run_gui(event_loop: EventLoop<()>, app: App, _explicit_window: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved_host(
+        name: &str,
+        host: &str,
+        port: u16,
+        ssh_port: u16,
+    ) -> loom_config::schema::RemoteHostConfig {
+        loom_config::schema::RemoteHostConfig {
+            name: name.into(),
+            host: host.into(),
+            port,
+            ssh_port,
+        }
+    }
+
+    #[test]
+    fn remote_target_uses_saved_host_by_name() {
+        let hosts = vec![saved_host("laptop", "me@10.0.0.2", 7898, 2222)];
+        assert_eq!(
+            resolve_remote_target(&hosts, "laptop".into(), None, None),
+            ("me@10.0.0.2".to_string(), 7898, 2222)
+        );
+    }
+
+    #[test]
+    fn remote_target_uses_saved_host_by_address_and_flags_win() {
+        let hosts = vec![saved_host("laptop", "me@10.0.0.2", 7898, 2222)];
+        assert_eq!(
+            resolve_remote_target(&hosts, "me@10.0.0.2".into(), None, None),
+            ("me@10.0.0.2".to_string(), 7898, 2222)
+        );
+        assert_eq!(
+            resolve_remote_target(&hosts, "me@10.0.0.2".into(), Some(7000), Some(22)),
+            ("me@10.0.0.2".to_string(), 7000, 22)
+        );
+    }
+
+    #[test]
+    fn remote_target_falls_back_to_defaults() {
+        assert_eq!(
+            resolve_remote_target(&[], "me@host".into(), None, None),
+            (
+                "me@host".to_string(),
+                loom_protocol::transport::DEFAULT_REMOTE_PORT,
+                22
+            )
+        );
+    }
 
     fn choose_default_session_for_test(
         active_sessions: Vec<&str>,

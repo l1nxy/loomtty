@@ -602,7 +602,11 @@ async fn probe_remote(host: &str, remote_port: u16, ssh_port: u16) -> RemoteProb
         height: 600,
         cell_width: 10.0,
         cell_height: 20.0,
-        session_name: "__probe__".to_string(),
+        // `__control__` is the server's CLI-command sentinel: it passes the
+        // session-name gate (which rejects any other `__`-prefixed name),
+        // creates no session, and doesn't reset the idle-shutdown timer —
+        // exactly what a list-only probe wants. `loomtty ls` uses the same.
+        session_name: "__control__".to_string(),
     };
 
     // Wrap the whole handshake+ListSessions sequence so every early return

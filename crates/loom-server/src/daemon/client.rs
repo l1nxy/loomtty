@@ -42,10 +42,10 @@ impl FlowCounters {
     /// Account for `len` bytes the writer just flushed. Returns true when
     /// the tick loop should be woken (a congested client drained).
     pub(crate) fn on_flushed(&self, len: usize) -> bool {
-        let prev = self.queued.fetch_sub(len, Ordering::AcqRel);
-        self.written.fetch_add(len as u64, Ordering::AcqRel);
+        let prev = self.queued.fetch_sub(len, Ordering::SeqCst);
+        self.written.fetch_add(len as u64, Ordering::SeqCst);
         let now = prev.saturating_sub(len);
-        now < DATA_LOW_WATER && self.resume_wanted.swap(false, Ordering::AcqRel)
+        now < DATA_LOW_WATER && self.resume_wanted.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -108,11 +108,11 @@ impl ClientState {
     pub(crate) fn try_send_frame(&self, frame: Bytes) -> Result<(), Bytes> {
         let len = frame.len();
         // Count before sending so the writer can never subtract first.
-        self.flow.queued.fetch_add(len, Ordering::AcqRel);
+        self.flow.queued.fetch_add(len, Ordering::SeqCst);
         match self.tx.try_send(frame) {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.flow.queued.fetch_sub(len, Ordering::AcqRel);
+                self.flow.queued.fetch_sub(len, Ordering::SeqCst);
                 Err(match e {
                     mpsc::error::TrySendError::Full(f) | mpsc::error::TrySendError::Closed(f) => f,
                 })
@@ -126,7 +126,7 @@ impl ClientState {
             Some(acked) => self
                 .flow
                 .written
-                .load(Ordering::Acquire)
+                .load(Ordering::SeqCst)
                 .saturating_sub(acked),
             None => 0,
         }
@@ -136,7 +136,7 @@ impl ClientState {
     /// transport is backed up, so damage stays in the accumulators and is
     /// sent as one up-to-date frame once the writer drains.
     pub(crate) fn is_congested(&self) -> bool {
-        self.flow.queued.load(Ordering::Acquire) > DATA_HIGH_WATER
+        self.flow.queued.load(Ordering::SeqCst) > DATA_HIGH_WATER
             || self.tx.capacity() < CONTROL_RESERVE
             || self.unacked() > FLOW_WINDOW
     }
@@ -144,14 +144,14 @@ impl ClientState {
     /// Remember that the tick skipped this client so the writer (or the
     /// next FlowAck) wakes it once the backlog drains.
     pub(crate) fn want_resume(&self) {
-        self.flow.resume_wanted.store(true, Ordering::Release);
+        self.flow.resume_wanted.store(true, Ordering::SeqCst);
     }
 
     /// Update stall detection. Returns true when the client has had data
     /// queued without any write progress for `STALL_TIMEOUT`.
     pub(crate) fn check_stalled(&mut self, now: Instant) -> bool {
-        let written = self.flow.written.load(Ordering::Acquire);
-        let queued = self.flow.queued.load(Ordering::Acquire);
+        let written = self.flow.written.load(Ordering::SeqCst);
+        let queued = self.flow.queued.load(Ordering::SeqCst);
         if queued == 0 || written != self.stall.last_written {
             self.stall.last_written = written;
             self.stall.since = None;

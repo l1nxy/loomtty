@@ -376,6 +376,7 @@ async fn key_echo_over_lossy_relay_with_background_output() {
     })
     .await;
     drop((r, w));
+    let stats = stream.stats.clone();
     let done = stream.done;
     let (kr, kw) = tokio::io::split(stream.io);
     let (mut kr, mut kw) = (BufReader::new(kr), BufWriter::new(kw));
@@ -501,8 +502,18 @@ async fn key_echo_over_lossy_relay_with_background_output() {
     assert!(p(0.99) < 1000, "p99 {} ms", p(0.99));
     assert!(latencies[latencies.len() - 1] < 2000);
     assert!(
-        max_queued <= DATA_HIGH_WATER + 512 * 1024,
+        max_queued <= DATA_HIGH_WATER + 64 * 1024,
         "server queue grew to {max_queued} bytes"
+    );
+    // Small datagrams (keys, acks) were duplicated in both directions and
+    // the copies arrived.
+    assert!(
+        stats.duplicates_sent.load(Ordering::Relaxed) > 0,
+        "client sent no duplicates"
+    );
+    assert!(
+        stats.replayed.load(Ordering::Relaxed) > 0,
+        "no server duplicate reached the client"
     );
     assert!(!done.is_finished(), "KCP session ended during the run");
     assert_eq!(
@@ -522,5 +533,209 @@ async fn key_echo_over_lossy_relay_with_background_output() {
     .unwrap();
     kw.flush().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
+    reader.abort();
+}
+
+/// Counts bytes read through it, like the real client's `CountingReader`
+/// (whose total minus the ServerHello is what `FlowAck` reports).
+struct Counting<R> {
+    inner: R,
+    n: Arc<AtomicU64>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Counting<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let read = (buf.filled().len() - before) as u64;
+        self.n.fetch_add(read, Ordering::Relaxed);
+        r
+    }
+}
+
+#[cfg(windows)]
+const BURST: &str = "for /L %i in (1,1,150000) do @echo %i abcdefghijklmnopqrstuvwxyz0123456789";
+#[cfg(not(windows))]
+const BURST: &str = "seq 1 150000 | sed 's/$/ abcdefghijklmnopqrstuvwxyz0123456789/'";
+
+/// End-to-end FlowAck: a client that acks the way the real one does
+/// (cumulative bytes after the ServerHello, every 50 ms) and then stops
+/// reading. The pipe is far larger than the window, so only the window can
+/// hold the server back: unacked bytes stop at FLOW_WINDOW plus one tick's
+/// frames, writing resumes once the client reads again, and when the burst
+/// is over both sides agree on the byte count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flow_ack_window_bounds_unacked_bytes_and_resumes() {
+    use super::client::FLOW_WINDOW;
+    const SLACK: u64 = 256 * 1024;
+    let hello_len = codec::SERVER_HELLO_LEN as u64;
+
+    let srv = TestServer::new(true);
+    // 8 MiB stands in for ssh + kernel buffers: the writer never blocks.
+    let (client_r, server_w) = tokio::io::duplex(8 << 20);
+    let (server_r, client_w) = tokio::io::duplex(64 * 1024);
+    let _handle = tokio::spawn(handle_remote_stream(
+        server_r,
+        server_w,
+        None,
+        srv.state.clone(),
+        srv.shutdown.clone(),
+        srv.input_notify.clone(),
+    ));
+    let received = Arc::new(AtomicU64::new(0));
+    let mut r = BufReader::new(Counting {
+        inner: client_r,
+        n: received.clone(),
+    });
+    let mut w = BufWriter::new(client_w);
+    let session = "kcp-flow-window";
+    handshake(&mut r, &mut w, session).await;
+    let w = Arc::new(Mutex::new(w));
+
+    // Server-side view of the (only) client: (written, flow_acked).
+    let sample = {
+        let state = srv.state.clone();
+        move || {
+            let state = state.clone();
+            async move {
+                let s = state.lock().await;
+                let c = s.clients.values().next().expect("client attached");
+                (
+                    c.flow.written.load(Ordering::SeqCst),
+                    c.flow_acked.unwrap_or(0),
+                )
+            }
+        }
+    };
+
+    let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
+    let reader = tokio::spawn(async move {
+        loop {
+            if pause_rx.wait_for(|p| !*p).await.is_err() {
+                break;
+            }
+            if codec::read_frame(&mut r).await.is_err() {
+                break;
+            }
+        }
+    });
+    let over_ack = Arc::new(AtomicU64::new(0));
+    let acker = {
+        let (w, received, over_ack, sample) = (
+            w.clone(),
+            received.clone(),
+            over_ack.clone(),
+            sample.clone(),
+        );
+        tokio::spawn(async move {
+            let mut acked = 0u64;
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tick.tick().await;
+                let rcv = received.load(Ordering::Relaxed).saturating_sub(hello_len);
+                if rcv <= acked {
+                    continue;
+                }
+                let (written, _) = sample().await;
+                if rcv > written {
+                    over_ack.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut w = w.lock().await;
+                if codec::encode_client_msg(&mut *w, &ClientMessage::FlowAck { received: rcv })
+                    .await
+                    .is_err()
+                    || w.flush().await.is_err()
+                {
+                    break;
+                }
+                acked = rcv;
+            }
+        })
+    };
+
+    {
+        let mut w = w.lock().await;
+        codec::encode_client_msg(
+            &mut *w,
+            &ClientMessage::RunCommand {
+                session_name: session.into(),
+                command: BURST.into(),
+                cwd: None,
+                wait: false,
+            },
+        )
+        .await
+        .unwrap();
+        w.flush().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    pause_tx.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (w1, a1) = sample().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (w2, a2) = sample().await;
+    eprintln!(
+        "flow window: paused written={w1}->{w2} acked={a1}->{a2} unacked={}",
+        w2.saturating_sub(a2)
+    );
+    assert!(
+        w1.saturating_sub(a1) > FLOW_WINDOW,
+        "the window was never reached (burst too small?): unacked {}",
+        w1.saturating_sub(a1)
+    );
+    assert!(
+        w2.saturating_sub(a2) <= FLOW_WINDOW + SLACK,
+        "unacked {} beyond the window",
+        w2.saturating_sub(a2)
+    );
+    assert!(
+        w2 - w1 <= 4096,
+        "server kept writing into a full window: +{} bytes",
+        w2 - w1
+    );
+
+    // Resume: the session makes progress and, once the burst is over, the
+    // client's count matches the server's exactly.
+    pause_tx.send(false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut prev = (0, 0, 0);
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (written, acked) = sample().await;
+        let rcv = received.load(Ordering::Relaxed) - hello_len;
+        let now = (written, acked, rcv);
+        if written == rcv && acked == rcv && now == prev {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no quiescence: {now:?}");
+        prev = now;
+    }
+    eprintln!("flow window: settled at {} bytes", prev.0);
+    assert!(prev.0 > w2, "no progress after the client resumed");
+    assert_eq!(over_ack.load(Ordering::Relaxed), 0, "FlowAck above written");
+    assert_eq!(
+        srv.state.lock().await.clients.len(),
+        1,
+        "slow client was disconnected"
+    );
+
+    {
+        let mut w = w.lock().await;
+        codec::encode_client_msg(
+            &mut *w,
+            &ClientMessage::KillSession {
+                session_name: session.into(),
+            },
+        )
+        .await
+        .unwrap();
+        w.flush().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    acker.abort();
     reader.abort();
 }

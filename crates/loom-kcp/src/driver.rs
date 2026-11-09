@@ -34,9 +34,16 @@ const TO_APP_LIMIT: usize = 64 * 1024;
 const APP_READ_CHUNK: usize = 16 * 1024;
 /// How long a closing session may spend flushing unacknowledged data.
 const CLOSE_FLUSH: Duration = Duration::from_secs(2);
-/// How long a server-shutdown close keeps reading the application pipe so
-/// the final ServerShutdown frame gets onto the wire.
+/// How long a server-shutdown close keeps reading the application pipe and
+/// retransmitting so the final ServerShutdown frame reaches the client: at
+/// least this long...
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(300);
+/// ...and at least two round trips plus a margin (one retransmission on a
+/// lossy link), but never longer than this.
+const SHUTDOWN_FLUSH_MAX: Duration = Duration::from_millis(1000);
+/// After the peer's CLOSE, how long received stream data is still handed to
+/// the application (the final frames before the close, e.g. ServerShutdown).
+const PEER_CLOSE_DRAIN: Duration = Duration::from_secs(1);
 /// How often a session logs its counters.
 const STATS_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -482,6 +489,13 @@ impl Engine {
         self.fatal
     }
 
+    /// Flush window for a server-shutdown close: two measured round trips
+    /// plus 100 ms, within [`SHUTDOWN_FLUSH`, `SHUTDOWN_FLUSH_MAX`].
+    fn shutdown_flush(&self) -> Duration {
+        let rtt = Duration::from_micros(self.stats.rtt_us.load(Ordering::Relaxed));
+        (rtt * 2 + Duration::from_millis(100)).clamp(SHUTDOWN_FLUSH, SHUTDOWN_FLUSH_MAX)
+    }
+
     fn log_stats(&self) {
         let s = &self.stats;
         log::info!(
@@ -527,6 +541,26 @@ impl Engine {
             }
         }
     }
+}
+
+/// Hand everything KCP has already reassembled to the application, bounded
+/// by `PEER_CLOSE_DRAIN` in case the application stopped reading.
+async fn drain_to_app<W>(eng: &mut Engine, app_w: &mut W, to_app: &mut BytesMut)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let deadline = Instant::now() + PEER_CLOSE_DRAIN;
+    loop {
+        eng.pull_app(to_app);
+        if to_app.is_empty() {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, app_w.write_all(&to_app[..])).await {
+            Ok(Ok(())) => to_app.clear(),
+            _ => break,
+        }
+    }
+    let _ = tokio::time::timeout_at(deadline, app_w.flush()).await;
 }
 
 async fn wait_shutdown(rx: &mut Option<watch::Receiver<bool>>) {
@@ -645,13 +679,18 @@ async fn run(
                 // Server: process shutdown (keep reading briefly so the final
                 // frame gets out). Client: the application asked to close.
                 closing = Some(match eng.cfg.role {
-                    Role::Server => (Instant::now() + SHUTDOWN_FLUSH, CloseReason::Shutdown),
+                    Role::Server => (Instant::now() + eng.shutdown_flush(), CloseReason::Shutdown),
                     Role::Client => (Instant::now() + CLOSE_FLUSH, CloseReason::AppClosed),
                 });
             }
             _ = tokio::time::sleep_until(wake) => {}
         }
     };
+    if reason == CloseReason::PeerClosed {
+        // Data that arrived before (or in the same batch as) the CLOSE is
+        // part of the stream: deliver it before the pipe closes.
+        drain_to_app(&mut eng, &mut app_w, &mut to_app).await;
+    }
     eng.log_stats();
     log::info!("kcp session {:016x} ended: {reason:?}", eng.cfg.session_id);
     reason
@@ -941,5 +980,85 @@ mod tests {
         assert_eq!(&buf, b"bye");
         assert_eq!(server.done.await.unwrap(), CloseReason::Shutdown);
         assert_eq!(client.done.await.unwrap(), CloseReason::PeerClosed);
+    }
+
+    /// Server -> client datagrams can be held back and then released as one
+    /// burst, so the client sees stream data and the CLOSE in one batch.
+    struct HoldLink {
+        deliver: mpsc::Sender<Inbound>,
+        from: SocketAddr,
+        hold: Arc<AtomicBool>,
+        held: SentLog,
+    }
+
+    impl DatagramSink for HoldLink {
+        fn send_to(&self, d: &[u8], _to: SocketAddr) {
+            if self.hold.load(Ordering::Acquire) {
+                self.held.lock().unwrap().push((d.to_vec(), self.from));
+            } else {
+                let _ = self.deliver.try_send((d.to_vec(), self.from));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_arriving_with_the_close_still_reaches_the_app() {
+        let (c_tx, c_rx) = mpsc::channel(4096);
+        let (s_tx, s_rx) = mpsc::channel(4096);
+        let hold = Arc::new(AtomicBool::new(false));
+        let held: SentLog = Default::default();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut server = spawn_driver(
+            cfg(Role::Server, vec![CA.parse().unwrap()]),
+            s_rx,
+            Arc::new(HoldLink {
+                deliver: c_tx.clone(),
+                from: SA.parse().unwrap(),
+                hold: hold.clone(),
+                held: held.clone(),
+            }),
+            Some(stop_rx),
+        );
+        let mut client = spawn_driver(
+            cfg(Role::Client, vec![SA.parse().unwrap()]),
+            c_rx,
+            Arc::new(Link {
+                deliver: s_tx,
+                from: CA.parse().unwrap(),
+                cut: Arc::new(AtomicBool::new(false)),
+                sent: Default::default(),
+            }),
+            None,
+        );
+        established(&mut client).await;
+        hold.store(true, Ordering::Release);
+        server.app.write_all(b"bye").await.unwrap();
+        stop_tx.send(true).unwrap();
+        // Unacknowledged: the server flushes until its deadline, then CLOSEs.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), &mut server.done)
+                .await
+                .unwrap()
+                .unwrap(),
+            CloseReason::Shutdown
+        );
+        let burst: Vec<_> = held.lock().unwrap().drain(..).collect();
+        assert!(
+            burst.len() >= 4,
+            "data + 3 CLOSE datagrams: {}",
+            burst.len()
+        );
+        for d in burst {
+            c_tx.try_send(d).unwrap();
+        }
+        let mut buf = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(5), client.app.read_exact(&mut buf))
+            .await
+            .expect("data delivered before EOF")
+            .expect("not EOF");
+        assert_eq!(&buf, b"bye");
+        assert_eq!(client.done.await.unwrap(), CloseReason::PeerClosed);
+        let mut rest = [0u8; 1];
+        assert_eq!(client.app.read(&mut rest).await.unwrap(), 0);
     }
 }

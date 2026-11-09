@@ -17,8 +17,18 @@ const BG_INTERVAL: Duration = Duration::from_millis(33);
 const BG_SIZE: usize = 1500;
 const REPLY_SIZE: usize = 1024;
 
-/// Run one key-echo measurement; returns sorted latencies in ms.
-async fn key_echo(dup_delay_ms: u16, seed: u64) -> Vec<u64> {
+/// Result of one key-echo run.
+struct EchoRun {
+    /// Sorted latencies in ms.
+    latencies: Vec<u64>,
+    /// Duplicates sent by (client, server).
+    dup_sent: (u64, u64),
+    /// Already-seen datagrams received by (client, server).
+    replayed: (u64, u64),
+}
+
+/// Run one key-echo measurement.
+async fn key_echo(dup_delay_ms: u16, seed: u64) -> EchoRun {
     let hub = UdpHub::bind(HubConfig {
         bind: std::net::Ipv4Addr::LOCALHOST,
         dup_delay_ms,
@@ -42,6 +52,7 @@ async fn key_echo(dup_delay_ms: u16, seed: u64) -> Vec<u64> {
         .await
         .expect("path established through the relay");
     let server = pending.activate();
+    let server_stats = server.stats.clone();
 
     // Server application: echo REPLY_SIZE bytes per 16-byte key and stream
     // BG_SIZE bytes every BG_INTERVAL. Messages: tag u8, seq u32, len u16.
@@ -127,7 +138,19 @@ async fn key_echo(dup_delay_ms: u16, seed: u64) -> Vec<u64> {
     assert!(!client.done.is_finished(), "session ended during the run");
 
     latencies.sort_unstable();
-    latencies
+    let get = |s: &loom_kcp::DriverStats| {
+        (
+            s.duplicates_sent.load(Ordering::Relaxed),
+            s.replayed.load(Ordering::Relaxed),
+        )
+    };
+    let (c_dup, c_rep) = get(&client.stats);
+    let (s_dup, s_rep) = get(&server_stats);
+    EchoRun {
+        latencies,
+        dup_sent: (c_dup, s_dup),
+        replayed: (c_rep, s_rep),
+    }
 }
 
 fn report(label: &str, l: &[u64]) {
@@ -148,15 +171,45 @@ fn report(label: &str, l: &[u64]) {
 /// "regressed" while staying robust on a loaded machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn key_echo_stays_bounded_over_lossy_link_with_background_output() {
-    let with_dup = key_echo(loom_kcp::DEFAULT_DUP_DELAY_MS, 0x1234_5678).await;
-    report("kcp+dup", &with_dup);
-    let p99 = percentile(&with_dup, 0.99);
+    let dup = key_echo(loom_kcp::DEFAULT_DUP_DELAY_MS, 0x1234_5678).await;
+    let with_dup = &dup.latencies;
+    report("kcp+dup", with_dup);
+    let without = key_echo(0, 0x1234_5678).await;
+    report("kcp (no dup)", &without.latencies);
+    eprintln!(
+        "dup_sent(client,server): with={:?} without={:?}; replayed(client,server): with={:?} without={:?}",
+        dup.dup_sent, without.dup_sent, dup.replayed, without.replayed
+    );
+    let p99 = percentile(with_dup, 0.99);
     let max = with_dup[with_dup.len() - 1];
     assert!(p99 < 1000, "p99 {p99} ms");
     assert!(max < 2000, "max {max} ms");
-    // Without duplication: reported for comparison only.
-    let without = key_echo(0, 0x1234_5678).await;
-    report("kcp (no dup)", &without);
+    // Duplication is on in one run and off in the other, and the copies
+    // actually arrive (the receiver discards them as already seen).
+    assert!(
+        dup.dup_sent.0 > 0 && dup.dup_sent.1 > 0,
+        "{:?}",
+        dup.dup_sent
+    );
+    assert_eq!(without.dup_sent, (0, 0));
+    assert!(
+        dup.replayed.0 > 0 && dup.replayed.1 > 0,
+        "{:?}",
+        dup.replayed
+    );
+    // And it pays off: same link, same seed, lower latency. Measured on a
+    // Windows dev box: mean 50-90 ms lower, p90 45-200 ms lower.
+    let mean = |l: &[u64]| l.iter().sum::<u64>() as f64 / l.len() as f64;
+    let (m_dup, m_without) = (mean(with_dup), mean(&without.latencies));
+    eprintln!("mean: kcp+dup={m_dup:.0} ms, no dup={m_without:.0} ms");
+    assert!(
+        m_dup < m_without,
+        "duplication did not lower the mean: {m_dup:.0} vs {m_without:.0} ms"
+    );
+    assert!(
+        percentile(with_dup, 0.9) <= percentile(&without.latencies, 0.9),
+        "duplication did not lower p90"
+    );
 }
 
 #[tokio::test]

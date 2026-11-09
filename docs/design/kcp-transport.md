@@ -182,6 +182,13 @@ spawns a fresh plain `ssh -W` and remembers the host as non-KCP for the
 negative-cache period (§9.3). Client and server are expected to be the same
 build (pre-release wire policy), so this is a one-time cost, not a hot path.
 
+Such a server also cannot decode `ClientMessage::FlowAck` (§8.4) and would
+drop the client on it, so the client sends `FlowAck` only to a server that
+has answered an upgrade request (any status, including `DISABLED`/`BUSY`)
+in this process, or over KCP. With `transport = "ssh"`, or a host that has
+never answered, the SSH path runs without the window (as before this
+branch); EOF before an `UpgradeReply` clears the remembered capability.
+
 ### 5.2 Datagram format
 
 Every UDP datagram in either direction is sealed. There are no plaintext
@@ -398,7 +405,10 @@ while costing far less than a KCP retransmission (RTO ≥ RTT).
   removes the session.
 - **Server shutdown**: `graceful_shutdown` already queues `ServerShutdown` to
   every client; the hub then closes all sessions with `CLOSE{1}` after a
-  short flush.
+  flush of two measured round trips plus 100 ms (300 ms to 1 s). A receiver
+  that gets `CLOSE` still hands the stream data it already reassembled (for
+  example that final `ServerShutdown`) to the application, for up to 1 s,
+  before closing its pipe.
 - **Roaming**: an authenticated datagram whose packet number is greater than
   every packet number seen so far, arriving from a new source address,
   moves the session's peer address there (mosh semantics). Replays and
@@ -539,6 +549,9 @@ that helps every remote transport is end-to-end flow control:
 - Clients that never send `FlowAck` (the web client until it is updated,
   older builds) are not flow-controlled: the rule activates per client on the
   first `FlowAck` it receives.
+- The client only sends `FlowAck` to servers known to decode it (§5.1, "Old
+  server / new client"): servers that predate the message drop the
+  connection on an unknown variant.
 
 This is a wire change (new message variant). The wire version is pre-release
 and unfrozen, so no version ladder is needed. It is scheduled as a separate

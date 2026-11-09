@@ -306,7 +306,7 @@ pub(crate) async fn run_tick_loop(
                             client
                                 .flow
                                 .resume_wanted
-                                .store(false, std::sync::atomic::Ordering::Release);
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         for (&pane_id, acc) in client.damage.iter_mut() {
                             if !acc.is_empty() {

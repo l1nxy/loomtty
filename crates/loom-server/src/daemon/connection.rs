@@ -52,7 +52,7 @@ pub(crate) async fn graceful_shutdown(state: &Arc<Mutex<Server>>) {
     // KCP sessions get a short flush window for the ServerShutdown frame,
     // then an explicit CLOSE so clients do not wait for the liveness timeout.
     if let Some(hub) = hub {
-        hub.close_all(std::time::Duration::from_millis(500)).await;
+        hub.close_all(std::time::Duration::from_millis(1200)).await;
     }
     let _ = std::fs::remove_file(transport::server_socket_path());
 }
@@ -477,7 +477,7 @@ pub(crate) async fn handle_client<R, W>(
                             && client
                                 .flow
                                 .resume_wanted
-                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                                .swap(false, std::sync::atomic::Ordering::SeqCst)
                         {
                             input_notify.notify_one();
                         }

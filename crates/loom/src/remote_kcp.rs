@@ -106,6 +106,40 @@ pub fn remember_fallback(key: &str) {
         .insert(key, Instant::now());
 }
 
+fn flow_capable() -> &'static Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(Mutex::default)
+}
+
+/// Remember that the server at `key` answered an upgrade request, which
+/// proves it understands `FlowAck`. Servers that predate the upgrade drop
+/// the connection on an unknown client message, so a client only sends
+/// `FlowAck` to servers it has seen answer (in this process).
+pub fn remember_flow_capable(key: &str) {
+    flow_capable()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string());
+}
+
+/// Forget it again (the server closed on an upgrade request: replaced by
+/// an older build).
+pub fn forget_flow_capable(key: &str) {
+    flow_capable()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+/// Whether `key` is known to understand `FlowAck`.
+pub fn is_flow_capable(key: &str) -> bool {
+    flow_capable()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
 /// The transport to actually attempt: `auto` for a negative-cached host
 /// becomes `ssh`.
 pub fn effective_transport(requested: RemoteTransport, key: &str) -> RemoteTransport {
@@ -278,6 +312,16 @@ mod tests {
         assert!(!c.contains("h:1", t0 + NEGATIVE_CACHE_TTL + Duration::from_secs(1)));
         // Expired entries are removed.
         assert!(!c.contains("h:1", t0));
+    }
+
+    #[test]
+    fn flow_capability_is_remembered_and_forgotten() {
+        let key = "flow-cap-test-host:7890";
+        assert!(!is_flow_capable(key));
+        remember_flow_capable(key);
+        assert!(is_flow_capable(key));
+        forget_flow_capable(key);
+        assert!(!is_flow_capable(key));
     }
 
     #[test]

@@ -93,8 +93,21 @@ fn secure_tmp_fallback() -> PathBuf {
     })
 }
 
+/// Non-empty value of an environment override, or `None`.
+fn env_override(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
 /// XDG_RUNTIME_DIR with proper fallback.
+///
+/// `LOOM_RUNTIME_DIR` (non-empty) overrides the platform lookup, so an
+/// isolated server instance gets its own `server.log`, shell-integration
+/// directory and Unix socket path (see also `LOOM_PIPE_NAME`,
+/// `LOOM_STATE_DIR`, `LOOM_CONFIG_FILE`).
 pub fn runtime_dir() -> PathBuf {
+    if let Some(dir) = env_override("LOOM_RUNTIME_DIR") {
+        return PathBuf::from(dir);
+    }
     if let Some(rd) = dirs::runtime_dir() {
         return rd;
     }
@@ -150,10 +163,32 @@ pub fn server_port() -> u16 {
     port_for_session("__loom_server__")
 }
 
+/// Default named pipe of the loom server on Windows.
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\loom-server";
+
 /// Named pipe path for the loom server on Windows.
+///
+/// `LOOM_PIPE_NAME` (non-empty) overrides it so a second server can run
+/// beside the user's. A bare name is placed under `\\.\pipe\`.
 #[cfg(windows)]
 pub fn server_pipe_name() -> String {
-    r"\\.\pipe\loom-server".to_string()
+    pipe_name_from(env_override("LOOM_PIPE_NAME").as_deref())
+}
+
+/// Resolve a pipe name from an optional override value (pure helper behind
+/// [`server_pipe_name`], also used by tests on every platform).
+pub fn pipe_name_from(value: Option<&std::ffi::OsStr>) -> String {
+    let Some(value) = value.map(|v| v.to_string_lossy().trim().to_string()) else {
+        return DEFAULT_PIPE_NAME.to_string();
+    };
+    if value.is_empty() {
+        return DEFAULT_PIPE_NAME.to_string();
+    }
+    if value.starts_with(r"\\") {
+        value
+    } else {
+        format!(r"\\.\pipe\{value}")
+    }
 }
 
 /// Get the directory for session state files.
@@ -192,4 +227,41 @@ pub fn state_dir() -> PathBuf {
         })
         .join("loom")
         .join("sessions")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn pipe_name_defaults_without_override() {
+        assert_eq!(pipe_name_from(None), DEFAULT_PIPE_NAME);
+        assert_eq!(pipe_name_from(Some(OsStr::new(""))), DEFAULT_PIPE_NAME);
+        assert_eq!(pipe_name_from(Some(OsStr::new("  "))), DEFAULT_PIPE_NAME);
+    }
+
+    #[test]
+    fn pipe_name_override_is_prefixed_when_bare() {
+        assert_eq!(
+            pipe_name_from(Some(OsStr::new("loom-review"))),
+            r"\\.\pipe\loom-review"
+        );
+        assert_eq!(
+            pipe_name_from(Some(OsStr::new(r"\\.\pipe\custom"))),
+            r"\\.\pipe\custom"
+        );
+    }
+
+    #[test]
+    fn runtime_dir_honours_override_and_ignores_empty() {
+        // Only this test touches LOOM_RUNTIME_DIR in this crate.
+        let dir = std::env::temp_dir().join("loom-runtime-override-test");
+        unsafe { std::env::set_var("LOOM_RUNTIME_DIR", &dir) };
+        assert_eq!(runtime_dir(), dir);
+        assert_eq!(server_socket_path(), dir.join("loom").join("loom.sock"));
+        unsafe { std::env::set_var("LOOM_RUNTIME_DIR", "") };
+        assert_ne!(runtime_dir(), PathBuf::from(""));
+        unsafe { std::env::remove_var("LOOM_RUNTIME_DIR") };
+    }
 }

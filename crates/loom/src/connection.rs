@@ -634,7 +634,7 @@ async fn remote_session(
 /// Where the loomtty protocol of a remote connection will run.
 enum DataPath {
     Kcp(loom_kcp::KcpStream),
-    Ssh(SshTunnel),
+    Ssh(Box<SshTunnel>),
     /// The attempt already failed with this reason.
     Done(DisconnectReason),
 }
@@ -664,7 +664,7 @@ async fn establish_data_path(
         Err(e) => return DataPath::Done(ssh_spawn_reason(e)),
     };
     let Some(udp_targets) = udp_targets else {
-        return DataPath::Ssh(tunnel);
+        return DataPath::Ssh(Box::new(tunnel));
     };
     let udp_targets = udp_targets.await.unwrap_or_default();
     let negotiated = {
@@ -686,7 +686,7 @@ async fn establish_data_path(
         }
         Negotiated::Stream => {
             log::info!("remote {}: data path on the SSH stream", target.host);
-            DataPath::Ssh(tunnel)
+            DataPath::Ssh(Box::new(tunnel))
         }
         Negotiated::Unavailable(why) => {
             let (_exit, stderr) = tunnel.shutdown().await;
@@ -721,7 +721,7 @@ async fn establish_data_path(
             );
             remember_fallback(&key);
             match spawn().await {
-                Ok(t) => DataPath::Ssh(t),
+                Ok(t) => DataPath::Ssh(Box::new(t)),
                 Err(e) => DataPath::Done(ssh_spawn_reason(e)),
             }
         }

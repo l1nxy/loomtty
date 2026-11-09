@@ -631,7 +631,7 @@ pub(crate) async fn run_tick_loop(
                 history_update: Option<(u64, usize)>,
                 force_scrollback_replace: bool,
                 /// CellDelta damage (pane, regions), re-merged on failure.
-                delta: Option<(u64, Vec<(u16, u16, u16)>)>,
+                delta: Option<DeltaDamage>,
             }
             let mut encoded: Vec<EncodedFrame> = Vec::new();
 
@@ -755,6 +755,9 @@ pub(crate) async fn run_tick_loop(
     }
 }
 
+/// A CellDelta's pane and damaged regions `(line, left, right)`.
+type DeltaDamage = (u64, Vec<(u16, u16, u16)>);
+
 /// Put the damage of a frame that could not be enqueued back into the
 /// client's accumulator so nothing is lost: a full sync is re-marked full,
 /// a CellDelta's regions are re-merged (with the cursor marked dirty).
@@ -763,7 +766,7 @@ fn requeue_unsent_damage(
     client: &mut super::client::ClientState,
     full_sync_pane: Option<u64>,
     force_scrollback_replace: bool,
-    delta: Option<(u64, Vec<(u16, u16, u16)>)>,
+    delta: Option<DeltaDamage>,
 ) {
     if let Some(pid) = full_sync_pane {
         let damage = client.damage.entry(pid).or_default();

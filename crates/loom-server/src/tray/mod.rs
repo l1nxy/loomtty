@@ -241,6 +241,9 @@ mod tests {
             viewport_height: 768.0,
             session_name: session_name.to_string(),
             last_sent_cursor: HashMap::new(),
+            flow: Default::default(),
+            stall: Default::default(),
+            flow_acked: None,
         }
     }
 

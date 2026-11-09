@@ -8,7 +8,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
 
-use super::client::ClientState;
+use super::client::{CLIENT_CHANNEL_FRAMES, ClientState, FlowCounters, StallTracker};
 use super::damage::DamageAccumulator;
 use super::server::{Server, ServerResponse};
 
@@ -42,8 +42,8 @@ pub(crate) async fn graceful_shutdown(state: &Arc<Mutex<Server>>) {
     if let Some(frame) = codec::frame_server_msg(&ServerMessage::ServerShutdown) {
         let frame = Bytes::from(frame);
         for client in s.clients.values() {
-            if let Err(e) = client.tx.try_send(frame.clone()) {
-                log::warn!("failed to send shutdown to client {}: {e}", client.id);
+            if client.try_send_frame(frame.clone()).is_err() {
+                log::warn!("failed to send shutdown to client {}", client.id);
             }
         }
     }
@@ -124,7 +124,8 @@ pub(crate) async fn handle_client<R, W>(
     }
 
     // Register client and get/create session
-    let (tx, mut rx) = mpsc::channel::<Bytes>(256);
+    let (tx, mut rx) = mpsc::channel::<Bytes>(CLIENT_CHANNEL_FRAMES);
+    let flow = FlowCounters::default();
     let client_id;
     let initial_frames: Vec<Vec<u8>>;
     {
@@ -158,6 +159,9 @@ pub(crate) async fn handle_client<R, W>(
                 viewport_height: client_viewport_h,
                 session_name: requested_session.clone(),
                 last_sent_cursor: HashMap::new(),
+                flow: flow.clone(),
+                stall: StallTracker::default(),
+                flow_acked: None,
             },
         );
 
@@ -264,7 +268,14 @@ pub(crate) async fn handle_client<R, W>(
 
     // Send frames without holding the lock
     for frame in initial_frames {
-        let _ = tx.send(Bytes::from(frame)).await;
+        // Counted like every other frame so the writer's accounting balances.
+        flow.queued
+            .fetch_add(frame.len(), std::sync::atomic::Ordering::AcqRel);
+        let len = frame.len();
+        if tx.send(Bytes::from(frame)).await.is_err() {
+            flow.queued
+                .fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
+        }
     }
     // Drop original sender — only the clone in ClientState should keep the
     // channel alive.  When the tick loop removes this client from s.clients,
@@ -273,14 +284,20 @@ pub(crate) async fn handle_client<R, W>(
     drop(tx);
 
     // Spawn writer task — batch multiple pending frames before flushing
-    // to reduce syscall overhead on high-throughput output.
+    // to reduce syscall overhead on high-throughput output. Every flushed
+    // batch is accounted in `flow`; when a congested client drains below
+    // the low-water mark the tick loop is woken to send the coalesced state.
+    let writer_flow = flow.clone();
+    let writer_notify = input_notify.clone();
     let write_handle = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
+            let mut batch = frame.len();
             if writer.write_all(&frame).await.is_err() {
                 break;
             }
             // Drain any additional frames that are already queued
             while let Ok(frame) = rx.try_recv() {
+                batch += frame.len();
                 if writer.write_all(&frame).await.is_err() {
                     return;
                 }
@@ -289,6 +306,9 @@ pub(crate) async fn handle_client<R, W>(
             if writer.flush().await.is_err() {
                 break;
             }
+            if writer_flow.on_flushed(batch) {
+                writer_notify.notify_one();
+            }
         }
     });
 
@@ -296,6 +316,20 @@ pub(crate) async fn handle_client<R, W>(
     let reader_result = std::panic::AssertUnwindSafe(async {
         loop {
             match codec::read_frame(&mut reader).await {
+                Ok(codec::Frame::ClientMsg(ClientMessage::FlowAck { received })) => {
+                    let mut s = state.lock().await;
+                    if let Some(client) = s.clients.get_mut(&client_id) {
+                        client.flow_acked = Some(client.flow_acked.unwrap_or(0).max(received));
+                        if !client.is_congested()
+                            && client
+                                .flow
+                                .resume_wanted
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            input_notify.notify_one();
+                        }
+                    }
+                }
                 Ok(codec::Frame::ClientMsg(msg)) => {
                     let is_input = matches!(msg, ClientMessage::Input { .. });
                     let mut s = state.lock().await;
@@ -313,14 +347,7 @@ pub(crate) async fn handle_client<R, W>(
                                 s.send_to_client(cid, &server_msg);
                             }
                             ServerResponse::SendFullPaneSync(cid, sync) => {
-                                if let (Some(client), Some(frame)) =
-                                    (s.clients.get(&cid), codec::frame_prepared_pane_sync(&sync))
-                                    && let Err(e) = client.tx.try_send(Bytes::from(frame))
-                                {
-                                    log::warn!(
-                                        "failed to send full pane sync to client {cid}: {e}"
-                                    );
-                                }
+                                s.send_full_pane_sync(cid, &sync);
                             }
                             ServerResponse::RemoveClient(cid) => {
                                 s.clients.remove(&cid);

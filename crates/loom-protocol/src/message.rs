@@ -543,6 +543,15 @@ pub enum ClientMessage {
         below: bool,
         request_id: u64,
     },
+    /// End-to-end flow control: cumulative bytes of server frames (after
+    /// the ServerHello) the client has received on this connection. Sent
+    /// by the client IO thread every 16 KiB or 50 ms after unacknowledged
+    /// data. A server limits the data it has in flight to a client only
+    /// once that client has sent its first `FlowAck`, so clients that
+    /// never send it (older builds, the web client) are unaffected.
+    FlowAck {
+        received: u64,
+    },
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).

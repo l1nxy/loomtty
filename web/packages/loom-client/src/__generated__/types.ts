@@ -69,7 +69,8 @@ export type ClientMessage =
   | { tag: "CapturePane"; sessionName: string; paneId: bigint; opts: CapturePaneOpts }
   | { tag: "ListPrompts"; sessionName: string; paneId: bigint }
   | { tag: "JumpToPrompt"; sessionName: string; paneId: bigint; fromOffset: number; direction: number }
-  | { tag: "CreatePaneAt"; paneId: bigint; below: boolean; requestId: bigint };
+  | { tag: "CreatePaneAt"; paneId: bigint; below: boolean; requestId: bigint }
+  | { tag: "FlowAck"; received: bigint };
 
 export interface ColumnState {
   tiles: (TileState)[];

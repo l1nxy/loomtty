@@ -97,9 +97,34 @@ impl Server {
         if let (Some(client), Some(frame)) = (
             self.clients.get(&client_id),
             loom_protocol::codec::frame_server_msg(msg),
-        ) && let Err(e) = client.tx.try_send(bytes::Bytes::from(frame))
+        ) && client.try_send_frame(bytes::Bytes::from(frame)).is_err()
         {
-            log::warn!("failed to send to client {client_id}: {e}");
+            log::warn!("failed to send to client {client_id}: channel full or closed");
+        }
+    }
+
+    /// Send a prepared full pane sync. If the client's channel is full the
+    /// sync is not lost: the pane is re-marked for a full resync (with
+    /// scrollback replace, since the watermark may already have moved), so
+    /// the tick loop repaints it once the client drains.
+    pub(crate) fn send_full_pane_sync(&mut self, client_id: u64, sync: &PreparedPaneSync) {
+        let Some(frame) = loom_protocol::codec::frame_prepared_pane_sync(sync) else {
+            return;
+        };
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        if client.try_send_frame(bytes::Bytes::from(frame)).is_err() {
+            log::debug!(
+                "full pane sync for pane {} to client {client_id} deferred (channel full)",
+                sync.meta.pane_id
+            );
+            client
+                .damage
+                .entry(sync.meta.pane_id)
+                .or_default()
+                .mark_full_with_scrollback_replace();
+            client.send_failures += 1;
         }
     }
 
@@ -118,13 +143,7 @@ impl Server {
                     self.send_to_client(cid, &msg);
                 }
                 ServerResponse::SendFullPaneSync(cid, sync) => {
-                    if let (Some(client), Some(frame)) = (
-                        self.clients.get(&cid),
-                        loom_protocol::codec::frame_prepared_pane_sync(&sync),
-                    ) && let Err(e) = client.tx.try_send(bytes::Bytes::from(frame))
-                    {
-                        log::warn!("failed to send full pane sync to client {cid}: {e}");
-                    }
+                    self.send_full_pane_sync(cid, &sync);
                 }
                 ServerResponse::RemoveClient(cid) => {
                     self.clients.remove(&cid);
@@ -141,7 +160,8 @@ impl Server {
         if let Some(frame) = loom_protocol::codec::frame_server_msg(msg) {
             let frame = bytes::Bytes::from(frame);
             for client in self.clients.values() {
-                if client.session_name == session_name && client.tx.try_send(frame.clone()).is_err()
+                if client.session_name == session_name
+                    && client.try_send_frame(frame.clone()).is_err()
                 {
                     log::warn!("failed to broadcast to client {}", client.id);
                 }
@@ -556,6 +576,13 @@ impl Server {
                     client.last_acked_generation = generation;
                 }
             }
+            ClientMessage::FlowAck { received } => {
+                // Normally consumed by the connection reader (which can wake
+                // the tick loop); kept here so every path records it.
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.flow_acked = Some(client.flow_acked.unwrap_or(0).max(received));
+                }
+            }
             ClientMessage::KillServer => {
                 responses.push(ServerResponse::ShutdownServer);
             }
@@ -645,12 +672,7 @@ impl Server {
                     self.send_to_client(cid, &msg);
                 }
                 ServerResponse::SendFullPaneSync(cid, sync) => {
-                    if let (Some(client), Some(frame)) = (
-                        self.clients.get(&cid),
-                        loom_protocol::codec::frame_prepared_pane_sync(&sync),
-                    ) {
-                        let _ = client.tx.try_send(bytes::Bytes::from(frame));
-                    }
+                    self.send_full_pane_sync(cid, &sync);
                 }
                 ServerResponse::RemoveClient(cid) => {
                     self.clients.remove(&cid);

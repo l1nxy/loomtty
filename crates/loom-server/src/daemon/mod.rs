@@ -1,6 +1,8 @@
 pub(crate) mod client;
 mod connection;
 mod damage;
+#[cfg(test)]
+mod kcp_tests;
 pub(crate) mod server;
 pub(crate) mod session;
 mod tick;
@@ -281,6 +283,24 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
         None
     };
 
+    // Optional UDP (KCP) data path for remote clients. Like the listeners
+    // above it is an add-on: a bind failure disables only KCP (clients in
+    // `auto` mode then stay on the SSH stream).
+    let kcp_hub = if tcp_listener.is_some() && ds.config.remote.kcp.enabled {
+        match start_kcp_hub(&ds.config.remote.kcp) {
+            Ok(hub) => {
+                state.lock().await.kcp_hub = Some(hub.clone());
+                Some(hub)
+            }
+            Err(e) => {
+                log::error!("kcp transport disabled: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Web gateway: serve the SPA + the authenticated `/ws` upgrade on the
     // `[web]` port via an axum app on its own task. Its graceful shutdown
     // rides a dedicated Notify (not the master `shutdown`, whose
@@ -372,7 +392,7 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
                     let client_shutdown = shutdown.clone();
                     let client_input_notify = input_notify.clone();
                     let (reader, writer) = stream.into_split();
-                    tokio::spawn(connection::handle_client(reader, writer, state, client_shutdown, client_input_notify));
+                    tokio::spawn(connection::handle_remote_stream(reader, writer, kcp_hub.clone(), state, client_shutdown, client_input_notify));
                 }
                 _ = shutdown.notified() => {
                     log::info!("accept loop shutting down");
@@ -415,7 +435,7 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
                     let client_shutdown = shutdown.clone();
                     let client_input_notify = input_notify.clone();
                     let (reader, writer) = stream.into_split();
-                    tokio::spawn(connection::handle_client(reader, writer, state, client_shutdown, client_input_notify));
+                    tokio::spawn(connection::handle_remote_stream(reader, writer, kcp_hub.clone(), state, client_shutdown, client_input_notify));
                     continue;
                 }
                 _ = shutdown.notified() => {
@@ -458,6 +478,35 @@ async fn bind_remote_listener(port: u16) -> Result<tokio::net::TcpListener> {
          WARNING: no authentication, intended for SSH tunnel use only"
     );
     Ok(tcp)
+}
+
+/// Bind the `[remote.kcp]` UDP hub.
+fn start_kcp_hub(cfg: &loom_config::schema::KcpServerConfig) -> Result<Arc<loom_kcp::UdpHub>> {
+    let bind: std::net::Ipv4Addr = if cfg.bind.is_empty() {
+        std::net::Ipv4Addr::UNSPECIFIED
+    } else {
+        cfg.bind
+            .parse()
+            .with_context(|| format!("[remote.kcp] bind {:?} is not an IPv4 address", cfg.bind))?
+    };
+    let hub = loom_kcp::UdpHub::bind(loom_kcp::HubConfig {
+        bind,
+        udp_port: cfg.udp_port,
+        dup_delay_ms: cfg.dup_delay_ms,
+        dup_max_bytes: cfg.dup_max_bytes,
+    })
+    .map_err(|e| {
+        bind_error(
+            "remote.kcp.udp_port",
+            std::net::SocketAddr::from((bind, cfg.udp_port)),
+            e,
+        )
+    })?;
+    log::info!(
+        "loomtty-server KCP/UDP data path on {} (sessions are keyed via the SSH tunnel)",
+        hub.local_addr()
+    );
+    Ok(hub)
 }
 
 /// Explain a listener bind failure in terms of the config key to change.

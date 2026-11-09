@@ -582,7 +582,8 @@ mod tests {
 
     #[test]
     fn remote_kcp_validation_bounds() {
-        let cases: &[(&str, fn(&mut LoomConfig))] = &[
+        type Mutate = fn(&mut LoomConfig);
+        let cases: &[(&str, Mutate)] = &[
             ("kcp.bind=hostname", |c| {
                 c.remote.kcp.bind = "example".into()
             }),

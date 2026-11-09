@@ -14,6 +14,7 @@ loom-protocol = { workspace = true }
 loom-session = { workspace = true }
 loom-config = { workspace = true }
 loom-procinfo = { workspace = true }
+loom-kcp = { workspace = true }
 rmp-serde = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }

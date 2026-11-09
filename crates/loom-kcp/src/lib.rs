@@ -19,6 +19,7 @@ pub mod hub;
 pub mod replay;
 pub mod seal;
 pub mod sys;
+pub mod testing;
 
 pub use bootstrap::{SessionParams, Status, UpgradeReply, UpgradeRequest};
 pub use client::{ClientEndpoint, EstablishError};

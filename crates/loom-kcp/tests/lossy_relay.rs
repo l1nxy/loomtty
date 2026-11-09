@@ -1,144 +1,15 @@
 //! Transport-level test: hub + client endpoint through a lossy, delaying
 //! UDP relay on loopback. Measures key-echo latency with background output.
 
-use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use loom_kcp::bootstrap::UpgradeReply;
+use loom_kcp::testing::{Impair, percentile, relay};
 use loom_kcp::{ClientEndpoint, EstablishError, HubConfig, UdpHub};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
 use tokio::time::Instant;
-
-/// Deterministic xorshift so runs are reproducible.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn chance(&mut self, p: f64) -> bool {
-        (self.next() % 1_000_000) as f64 / 1_000_000.0 < p
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Impair {
-    loss: f64,
-    /// Probability that a loss starts a burst of 3.
-    burst: f64,
-    delay: Duration,
-    jitter_ms: u64,
-}
-
-/// One direction of the relay: receive on `from_sock`, forward through
-/// `to_sock` to the address `dest` currently holds.
-fn pump(
-    from_sock: Arc<UdpSocket>,
-    to_sock: Arc<UdpSocket>,
-    dest: Arc<std::sync::Mutex<Option<SocketAddr>>>,
-    learn: Option<Arc<std::sync::Mutex<Option<SocketAddr>>>>,
-    imp: Impair,
-    seed: u64,
-    blocked: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        let mut rng = Rng(seed);
-        let mut burst_left = 0u32;
-        let mut buf = vec![0u8; 2048];
-        loop {
-            let Ok((n, src)) = from_sock.recv_from(&mut buf).await else {
-                continue;
-            };
-            if let Some(learn) = &learn {
-                *learn.lock().unwrap() = Some(src);
-            }
-            if blocked.load(Ordering::Relaxed) {
-                continue;
-            }
-            if burst_left > 0 {
-                burst_left -= 1;
-                continue;
-            }
-            if rng.chance(imp.loss) {
-                if rng.chance(imp.burst) {
-                    burst_left = 2;
-                }
-                continue;
-            }
-            let Some(to) = *dest.lock().unwrap() else {
-                continue;
-            };
-            let jitter = if imp.jitter_ms > 0 {
-                rng.next() % (2 * imp.jitter_ms + 1)
-            } else {
-                0
-            };
-            let delay = (imp.delay + Duration::from_millis(jitter))
-                .saturating_sub(Duration::from_millis(imp.jitter_ms));
-            let data = buf[..n].to_vec();
-            let out = to_sock.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let _ = out.send_to(&data, to).await;
-            });
-        }
-    });
-}
-
-struct Relay {
-    /// Address the client sends to (stands in for the server's address).
-    client_facing: SocketAddr,
-    /// Address the hub sees as the client (advertised as candidate).
-    hub_facing: SocketAddrV4,
-    blocked: Arc<AtomicBool>,
-}
-
-async fn relay(hub: SocketAddr, imp: Impair, seed: u64) -> Relay {
-    let c = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let client_addr = Arc::new(std::sync::Mutex::new(None));
-    let hub_addr = Arc::new(std::sync::Mutex::new(Some(hub)));
-    let blocked = Arc::new(AtomicBool::new(false));
-    // client -> hub
-    pump(
-        c.clone(),
-        s.clone(),
-        hub_addr,
-        Some(client_addr.clone()),
-        imp,
-        seed,
-        blocked.clone(),
-    );
-    // hub -> client
-    pump(
-        s.clone(),
-        c.clone(),
-        client_addr,
-        None,
-        imp,
-        seed ^ 0x9e37_79b9_7f4a_7c15,
-        blocked.clone(),
-    );
-    let hub_facing = match s.local_addr().unwrap() {
-        SocketAddr::V4(a) => a,
-        _ => unreachable!(),
-    };
-    Relay {
-        client_facing: c.local_addr().unwrap(),
-        hub_facing,
-        blocked,
-    }
-}
-
-fn percentile(sorted: &[u64], p: f64) -> u64 {
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx]
-}
 
 const KEYS: u32 = 300;
 const KEY_INTERVAL: Duration = Duration::from_millis(20);

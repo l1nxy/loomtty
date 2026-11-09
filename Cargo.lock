@@ -2924,6 +2924,7 @@ dependencies = [
  "libc",
  "log",
  "loom-config",
+ "loom-kcp",
  "loom-layout",
  "loom-procinfo",
  "loom-protocol",

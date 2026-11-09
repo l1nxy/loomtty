@@ -47,6 +47,9 @@ pub(crate) struct Server {
     /// `client_id` awaiting its exit. Fulfilled (and removed) when the pane's
     /// process exits; dropped when the waiting client disconnects.
     pub(crate) pending_pane_waits: HashMap<u64, u64>,
+    /// UDP hub for KCP sessions (`[remote.kcp]`), if enabled. Held here so
+    /// `graceful_shutdown` can close those sessions explicitly.
+    pub(crate) kcp_hub: Option<std::sync::Arc<loom_kcp::UdpHub>>,
 }
 
 const CONTROL_SESSION: &str = "__control__";
@@ -87,6 +90,7 @@ impl Server {
             shut_down: false,
             pty_notify: None,
             pending_pane_waits: HashMap::new(),
+            kcp_hub: None,
         }
     }
 

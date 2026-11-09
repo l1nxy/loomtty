@@ -926,13 +926,13 @@ pub fn query_remote_sessions(
 
             let result = rt.block_on(async {
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    REMOTE_PROBE_TIMEOUT,
                     probe_remote(&host, remote_port, ssh_port),
                 )
                 .await
                 {
                     Ok(r) => r,
-                    Err(_) => RemoteProbeResult::Error("connection timed out".into()),
+                    Err(_) => RemoteProbeResult::Error(probe_timeout_message()),
                 }
             });
 
@@ -945,6 +945,20 @@ pub fn query_remote_sessions(
             });
         })
         .ok();
+}
+
+/// Upper bound for one palette probe (ssh connect + auth + handshake +
+/// ListSessions). ssh alone needs several round trips; on a ~200 ms link
+/// with 10%+ loss a single lost handshake packet costs a 1-3 s TCP
+/// retransmit, so the old 5 s cap killed ssh mid-auth and the palette
+/// reported a healthy server as unreachable.
+const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn probe_timeout_message() -> String {
+    format!(
+        "connection timed out: no answer within {} s (slow or lossy link?)",
+        REMOTE_PROBE_TIMEOUT.as_secs()
+    )
 }
 
 pub fn probe_remote_sessions_blocking(host: &str, remote_port: u16, ssh_port: u16) -> Vec<String> {
@@ -961,13 +975,13 @@ pub fn probe_remote_sessions_blocking(host: &str, remote_port: u16, ssh_port: u1
 
     let result = rt.block_on(async {
         match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            REMOTE_PROBE_TIMEOUT,
             probe_remote(host, remote_port, ssh_port),
         )
         .await
         {
             Ok(r) => r,
-            Err(_) => RemoteProbeResult::Error("connection timed out".into()),
+            Err(_) => RemoteProbeResult::Error(probe_timeout_message()),
         }
     });
 
@@ -997,7 +1011,7 @@ async fn probe_remote(host: &str, remote_port: u16, ssh_port: u16) -> RemoteProb
         ssh_port,
         &[
             "-o",
-            "ConnectTimeout=4",
+            "ConnectTimeout=10",
             "-o",
             "StrictHostKeyChecking=accept-new",
         ],

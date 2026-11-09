@@ -223,8 +223,10 @@ preset_widths = [
 
 | Key | Type | Default | Description |
 | --- | ---- | ------- | ----------- |
-| `enabled` | bool | `false` | Listen for remote attach connections. |
-| `port` | int | `7890` | Listener port. |
+| `enabled` | bool | `false` | Server: listen for remote attach connections (on `127.0.0.1`, for SSH tunnels). |
+| `port` | int | `7890` | Server: listener port. |
+| `transport` | string | `"auto"` | Client: data path for remote hosts — `"auto"` (try UDP, fall back to SSH), `"kcp"` (UDP only), `"ssh"` (never UDP). |
+| `kcp_punch_timeout_ms` | int | `3000` | Client: how long to try to establish the UDP path (500–30000). |
 | `hosts` | table[] | `[]` | Saved hosts shown in the session palette. |
 
 Each entry in `hosts` is:
@@ -235,16 +237,35 @@ Each entry in `hosts` is:
 | `host` | string | — | Hostname or IP. |
 | `port` | int | `7890` | Remote loomtty port. |
 | `ssh_port` | int | `22` | SSH port for the tunnel. |
+| `transport` | string | — | Optional per-host override of `[remote] transport`. |
+| `udp_host` | string | `""` | Optional address to send UDP to when the SSH host name is not reachable over UDP (jump hosts, `ProxyCommand`). Empty = the host `ssh` connects to. |
+
+### `[remote.kcp]`
+
+Server-side settings for the encrypted UDP (KCP) data path. Nothing listens on
+UDP unless `enabled = true` (and `[remote] enabled = true`).
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `enabled` | bool | `false` | Offer the UDP transport to remote clients. |
+| `bind` | string | `""` | IPv4 address to bind; empty = all IPv4 interfaces. Set it to one interface (e.g. a VPN address) to limit exposure. |
+| `udp_port` | int | `0` | UDP port; `0` = OS-assigned at server start. Fix it only if you want an explicit firewall rule. |
+| `dup_delay_ms` | int | `15` | Small datagrams are sent a second time after this delay (0–200; `0` disables duplication). |
+| `dup_max_bytes` | int | `300` | Only datagrams with at most this much payload are duplicated (0–1166). |
 
 ```toml
 [remote]
 enabled = true
 port = 7890
 
+[remote.kcp]
+enabled = true
+
 [[remote.hosts]]
 name = "devbox"
 host = "dev.example.com"
 ssh_port = 22
+transport = "auto"
 ```
 
 See [Remote & Predictive Echo](/guide/remote-attach).

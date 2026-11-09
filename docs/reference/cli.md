@@ -38,7 +38,7 @@ Connect to a `loomtty-server` on another host over an SSH tunnel. See
 [Remote & Predictive Echo](/guide/remote-attach) for the full setup.
 
 ```bash
-loomtty remote <user@host | saved-name> [session] [--port 7890] [--ssh-port 22]
+loomtty remote <user@host | saved-name> [session] [--port 7890] [--ssh-port 22] [--transport auto|kcp|ssh]
 ```
 
 When `--port` / `--ssh-port` are omitted and the target matches a saved
@@ -50,6 +50,7 @@ When `--port` / `--ssh-port` are omitted and the target matches a saved
 | `[session]` | — | Session to attach to / create on the remote. |
 | `--port <n>` | saved host's `port`, else `7890` | The remote's `[remote] port` (the loopback TCP port the server listens on). |
 | `--ssh-port <n>` | saved host's `ssh_port`, else `22` | SSH port for the tunnel. |
+| `--transport <t>` | saved host's `transport`, else `[remote] transport` (`auto`) | Data path: `auto` tries the encrypted UDP (KCP) transport and falls back to the SSH stream, `kcp` requires UDP, `ssh` never tries it. Applies to every remote connection of this client process. See [UDP transport](/guide/remote-attach#udp-transport-kcp). |
 
 ## Configuration
 

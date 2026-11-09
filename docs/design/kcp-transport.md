@@ -1,6 +1,7 @@
 # KCP/UDP transport for remote attach — design
 
-Status: design, not implemented. Branch `feat/kcp-transport`.
+Status: implemented on branch `feat/kcp-transport` (steps 1–10 of §13);
+deviations and decisions on the open questions are recorded in §15.
 
 ## 1. Motivation
 
@@ -903,3 +904,95 @@ to the `dev` baseline.
 - **Windows firewall prompt** when the server first binds a UDP socket on all
   interfaces — to be verified in the review environment, with the outcome
   documented in the guide.
+
+## 15. Implementation notes
+
+### 15.1 Deviations from the plan
+
+- **No `windows-sys` dependency in `loom-kcp`.** `WSAIoctl(SIO_UDP_CONNRESET)`
+  and `timeBeginPeriod`/`timeEndPeriod` are declared in small `extern
+  "system"` blocks (`sys.rs`), which avoids feature-flag churn on a shared
+  dependency.
+- **Sends bypass tokio.** Each UDP socket is split into a non-blocking
+  `std::net::UdpSocket` clone used for immediate `send_to` from the driver (a
+  full buffer is just loss) and a tokio handle for receiving.
+- **`kcp` 0.6 `check()` returns a delay**, not an absolute time as in the C
+  library; the driver uses it as such and clamps wake-ups to >= 1 ms.
+- **Explicit close handle.** Closing the application pipe is not a reliable
+  signal on the client: the protocol writer task can keep its half alive while
+  blocked on the UI channel. `KcpStream` therefore carries a `KcpCloser`; the
+  client calls it when the protocol loop ends or is cancelled and waits (<= 2.5
+  s) for the driver to flush and send CLOSE before its runtime is dropped.
+  Without it the review run showed every server-side session ending by the
+  15 s liveness timeout instead of CLOSE.
+- **Select delivery.** After `Select('K')` the client closes ssh's stdin and
+  lets ssh exit on its own (<= 3 s) instead of killing it at once, which could
+  drop the Select byte.
+- **Tunnel target is `127.0.0.1`, not `localhost`.** The listener binds
+  127.0.0.1 only; on a remote where `localhost` resolves to `::1` first,
+  Win32-OpenSSH's sshd failed the forward silently (ssh exits 0, no stderr).
+  This was a pre-existing problem for any Windows remote host, found in the
+  review environment.
+- **Transport resolution happens at connect time.** Instead of adding fields
+  to `RemoteConnectionConfig` (constructed in many places), `App::connect`
+  looks up the saved host (by host and port) in `[remote]`, and the CLI flag
+  is a process-wide `App::transport_override`.
+- **`DISABLED`/`BUSY` are not negative-cached.** Only a punch timeout and a
+  pre-KCP server put a host on the 10-minute SSH list; a refusal costs one
+  round trip per connect.
+- **Pending sessions also end by liveness.** A bootstrapped session whose
+  client never sends a datagram is dead after 15 s, before the 30 s Select
+  grace; the Select timeout then only closes the TCP stream.
+- **Test support is public.** The lossy relay lives in `loom_kcp::testing` so
+  the transport test and the server-level test share it.
+- **Server-level test isolation.** The server tests set `LOOM_TEST_STATE_DIR`
+  to a scratch directory so the sessions they create are never autosaved into
+  the real state directory.
+- **Stats.** Duplicates and replays the receiver discards are counted
+  separately (`dup_or_replay_rx`) from authentication failures (`dropped`).
+
+### 15.2 Decisions on the open questions (§14)
+
+- IPv6: not in v1 (IPv4 only; IPv6 literals and AAAA results are skipped).
+- Client default: `transport = "auto"` (one extra round trip, ~0.3–0.6 s
+  measured including `ssh -G`, against servers with KCP disabled).
+- FlowAck (step 9): landed on this branch; the server honours it per client
+  after the first FlowAck, window 128 KiB.
+- Keystroke-timing chaff: not implemented; documented in the guide.
+- Delay-based congestion control: not implemented (future work).
+- The SSH tunnel is closed after `K`.
+- Loopback listener authentication: unchanged (separate issue).
+- The vitepress docs build accepts `docs/design/kcp-transport.md`.
+
+### 15.3 Review run
+
+Server: the branch's release build on a Windows host, started in the desktop
+session with `LOOM_CONFIG_FILE`, `LOOM_STATE_DIR`, `LOOM_RUNTIME_DIR` and
+`LOOM_PIPE_NAME` pointing at review-only values, a separate `[remote] port`
+and `[remote.kcp] enabled = true` (`udp_port = 0`). Client: `remote_echo`
+(release) on a second Windows host about 175 ms RTT away over an overlay VPN,
+no inbound firewall rules on either side. n = 1200 keys at 50 ms, latency until
+`received_ack` covers the key (ms):
+
+| transport          | p50 | p90 | p99 | max | > 250 ms |
+| ------------------ | --- | --- | --- | --- | -------- |
+| ssh                | 227 | 355 | 470 | 578 | 24.2 %   |
+| kcp                | 185 | 194 | 285 | 402 | 1.3 %    |
+| auto (→ kcp)       | 185 | 195 | 297 | 397 | 1.5 %    |
+| ssh + background   | 227 | 366 | 480 | 555 | 26.8 %   |
+| kcp + background   | 186 | 196 | 230 | 387 | 0.6 %    |
+| auto + background  | 187 | 198 | 242 | 389 | 0.8 %    |
+
+"background" is a second pane printing a 1400-character line every 33 ms.
+Punching completed in ~175 ms (one round trip) on every run; the UDP path
+needed no firewall rule on either host. With the background stream the SSH
+path did not collapse (the prototype's `ssh -W` TCP stream measured p50 ≈ 19 s
+with a similar background load, §1): the bounded server queue plus FlowAck
+keep it at the idle numbers. `dev` itself was not benchmarked side by side. `auto`
+against the same server with `[remote.kcp] enabled = false` connected over SSH,
+attaching 0.3–0.6 s later than `--transport ssh`. The user's own server on the
+review host kept its pipe, port and log untouched throughout.
+
+Not observed: whether Windows Firewall showed an "allow access" prompt on the
+review host's desktop when the server bound its UDP socket; the punched flow
+worked regardless.

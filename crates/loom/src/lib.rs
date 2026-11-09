@@ -21,6 +21,15 @@ mod init;
 mod macos;
 mod recent_hosts;
 mod remote_kcp;
+
+/// Headless entry points for tools and benchmarks that drive a remote
+/// connection with the real client code (e.g. `examples/remote_echo.rs`).
+pub mod remote_tools {
+    pub use crate::connection::connect_remote;
+    pub use crate::remote_kcp::RemoteTransportOptions;
+    pub use loom_app::app::{DisconnectReason, ServerEvent};
+    pub use loom_config::schema::RemoteTransport;
+}
 mod remote_validate;
 mod web;
 

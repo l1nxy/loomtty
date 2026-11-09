@@ -126,20 +126,27 @@ async fn delayed_backspace_echo_survives_receipt_and_partial_updates() {
         let mut server = prompt();
         let mut engine = PredictionEngine::new(PredictionMode::Always, 0, false);
         let mut link = Link::new();
+        // "hello" was typed in this edit run and has been echoed: that run's
+        // anchor (after "$ ") is what bounds the force-visible Backspaces.
+        let mut before_typing = ClientPaneGrid::new(80, 24, 0);
+        before_typing.viewport[0].set_ch('$');
+        before_typing.cursor_col = 2;
+        engine.new_user_input_track_hidden(1, b"hello", &before_typing, 1);
+        engine.on_server_sync(1, &client, 1, 1);
         // Three edits before the first RTT; server receipt is independent of
         // shell processing. The first old frame must not cancel later edits.
-        for seq in 1..=3 {
+        for seq in 2..=4 {
             engine.new_user_input_force_visible(1, b"\x7f", &client, seq);
         }
         assert_eq!(engine.get_overlay_cursor(1), Some((0, 4)));
-        link.send(rtt, &server, 3, 0);
+        link.send(rtt, &server, 4, 1);
         server.cursor_col = 6;
         server.viewport[6].set_ch(' ');
-        link.send(rtt + 40, &server, 3, 1);
+        link.send(rtt + 40, &server, 4, 2);
         server.cursor_col = 4;
         server.viewport[4].set_ch(' ');
         server.viewport[5].set_ch(' ');
-        link.send(rtt + 180, &server, 3, 3);
+        link.send(rtt + 180, &server, 4, 4);
         for time in [rtt, rtt + 40, rtt + 179] {
             link.deliver(time, &mut client, &mut engine).await;
             assert_eq!(

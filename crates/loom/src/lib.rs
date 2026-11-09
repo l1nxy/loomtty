@@ -20,6 +20,7 @@ mod init;
 #[cfg(target_os = "macos")]
 mod macos;
 mod recent_hosts;
+mod remote_kcp;
 mod remote_validate;
 mod web;
 
@@ -219,6 +220,7 @@ pub fn run(cli: CliCommand) -> Result<()> {
         session_name,
         port,
         ssh_port,
+        transport,
     } = cli
     {
         let mut config = LoomConfig::load()?;
@@ -268,6 +270,8 @@ pub fn run(cli: CliCommand) -> Result<()> {
             port,
             ssh_port,
         });
+        // `--transport` applies to every remote connection of this process.
+        app.transport_override = transport.and_then(|t| t.parse().ok());
         // Recent-host recording is deferred to connect_remote_session()
         // so that only successfully initiated connections get persisted.
         run_gui(event_loop, app, explicit_window)?;

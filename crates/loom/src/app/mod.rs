@@ -294,6 +294,9 @@ pub(crate) struct App {
     /// can trigger `Cancelled` mid-connect. Exists only while the active slot
     /// is still in a transient `!connected` state — slot switches drop it.
     pub connection_cancel: Option<Arc<tokio::sync::Notify>>,
+    /// `loomtty remote --transport`: overrides the configured transport for
+    /// every remote connection this process opens.
+    pub transport_override: Option<loom_config::schema::RemoteTransport>,
 
     /// Redraw-gating ticker for the new `loom-ui` animation layer.
     ///
@@ -651,6 +654,7 @@ impl App {
             last_focus_follows_mouse: None,
             last_frame: Instant::now(),
             connection_cancel: None,
+            transport_override: None,
             motion_ticker: Arc::new(loom_motion::Ticker::new()),
             ui_taffy_tree: std::cell::RefCell::new(taffy::TaffyTree::new()),
             // 256 KB initial chunk — enough for a typical chrome paint
@@ -678,10 +682,17 @@ impl App {
         let proxy = self.event_loop_proxy.clone();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let (tx, rx) = if let Some(ref rc) = self.core.remote_config {
+            let opts = crate::remote_kcp::options_for(
+                &self.core.config.remote,
+                self.transport_override,
+                &rc.host,
+                rc.port,
+            );
             crate::connection::connect_remote(
                 &rc.host,
                 rc.port,
                 rc.ssh_port,
+                opts,
                 viewport,
                 proxy,
                 cancel.clone(),

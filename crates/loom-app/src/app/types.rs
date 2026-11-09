@@ -570,6 +570,9 @@ pub enum DisconnectReason {
     /// ever accepted a connection — e.g. a config error. Retrying would
     /// just launch another copy that fails the same way.
     ServerStartFailed(String),
+    /// `transport = "kcp"` was forced but the UDP path could not be used
+    /// (server has it disabled, UDP blocked, no IPv4 address, ...).
+    TransportUnavailable(String),
 
     // ── Transient: reconnect makes sense ──
     /// No bytes received within the startup grace window.
@@ -597,6 +600,7 @@ impl DisconnectReason {
                 | InvalidTarget(_)
                 | Cancelled
                 | ServerStartFailed(_)
+                | TransportUnavailable(_)
         )
     }
 }
@@ -615,6 +619,7 @@ impl std::fmt::Display for DisconnectReason {
             InvalidTarget(s) => write!(f, "invalid target: {s}"),
             Cancelled => write!(f, "cancelled"),
             ServerStartFailed(s) => write!(f, "local server failed to start: {s}"),
+            TransportUnavailable(s) => write!(f, "UDP transport unavailable: {s}"),
             Timeout => write!(f, "connection timed out"),
             RemoteEof => write!(f, "connection closed"),
             Other(s) => write!(f, "{s}"),

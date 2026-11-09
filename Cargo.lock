@@ -2884,6 +2884,7 @@ dependencies = [
  "loom-config",
  "loom-gpu",
  "loom-input",
+ "loom-kcp",
  "loom-layout",
  "loom-motion",
  "loom-protocol",

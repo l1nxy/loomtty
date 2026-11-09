@@ -87,6 +87,12 @@ pub enum Command {
         /// ssh_port, else 22)
         #[arg(long)]
         ssh_port: Option<u16>,
+
+        /// Data transport: `auto` tries the encrypted UDP (KCP) path and falls
+        /// back to the SSH stream, `kcp` requires UDP, `ssh` never tries it
+        /// (default: the host's `transport`, else `[remote] transport`)
+        #[arg(long, value_parser = ["auto", "kcp", "ssh"])]
+        transport: Option<String>,
     },
 
     /// IPC commands for scripting
@@ -243,11 +249,13 @@ pub fn resolve(cli: Cli) -> CliCommand {
             session_name,
             port,
             ssh_port,
+            transport,
         }) => CliCommand::Remote {
             host,
             session_name,
             port,
             ssh_port,
+            transport,
         },
         Some(Command::Msg { subcommand, json }) => {
             let sub = match subcommand {
@@ -384,6 +392,7 @@ pub enum CliCommand {
         session_name: Option<String>,
         port: Option<u16>,
         ssh_port: Option<u16>,
+        transport: Option<String>,
     },
     Msg {
         subcommand: MsgSubcommand,

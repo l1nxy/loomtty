@@ -508,6 +508,8 @@ mod tests {
             host: host.into(),
             port,
             ssh_port,
+            transport: None,
+            udp_host: String::new(),
         }
     }
 

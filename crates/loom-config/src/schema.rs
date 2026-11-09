@@ -36,7 +36,7 @@ pub struct LoomConfig {
     pub layout: LayoutConfig,
     #[garde(skip)]
     pub gesture: GestureConfig,
-    #[garde(skip)]
+    #[garde(dive)]
     pub remote: RemoteConfig,
     #[garde(skip)]
     pub session: SessionConfig,
@@ -972,12 +972,26 @@ impl Default for GestureConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(default)]
 pub struct RemoteConfig {
+    /// Server: listen on 127.0.0.1:`port` for SSH-tunnelled clients.
+    #[garde(skip)]
     pub enabled: bool,
+    #[garde(skip)]
     pub port: u16,
+    #[garde(dive)]
     pub hosts: Vec<RemoteHostConfig>,
+    /// Server: the optional encrypted UDP (KCP) data path.
+    #[garde(dive)]
+    pub kcp: KcpServerConfig,
+    /// Client: default transport for remote hosts.
+    #[garde(skip)]
+    pub transport: RemoteTransport,
+    /// Client: how long to try to bring up the UDP path before falling
+    /// back to SSH (`auto`) or failing (`kcp`).
+    #[garde(range(min = 500, max = 30000))]
+    pub kcp_punch_timeout_ms: u64,
 }
 
 impl Default for RemoteConfig {
@@ -986,7 +1000,108 @@ impl Default for RemoteConfig {
             enabled: false,
             port: default_remote_port(),
             hosts: Vec::new(),
+            kcp: KcpServerConfig::default(),
+            transport: RemoteTransport::Auto,
+            kcp_punch_timeout_ms: 3000,
         }
+    }
+}
+
+/// How a client reaches a remote server's data path.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteTransport {
+    /// Try the UDP (KCP) path, fall back to the SSH stream.
+    #[default]
+    Auto,
+    /// UDP (KCP) only; fail if it cannot be established.
+    Kcp,
+    /// The SSH stream only (no upgrade attempt).
+    Ssh,
+}
+
+impl RemoteTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteTransport::Auto => "auto",
+            RemoteTransport::Kcp => "kcp",
+            RemoteTransport::Ssh => "ssh",
+        }
+    }
+}
+
+impl std::str::FromStr for RemoteTransport {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(RemoteTransport::Auto),
+            "kcp" => Ok(RemoteTransport::Kcp),
+            "ssh" => Ok(RemoteTransport::Ssh),
+            other => Err(format!(
+                "unknown transport {other:?} (expected auto, kcp or ssh)"
+            )),
+        }
+    }
+}
+
+/// Server-side `[remote.kcp]`: the encrypted UDP data path. Off by
+/// default — with `enabled = false` no UDP socket is opened and upgrade
+/// requests are answered with "disabled".
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[serde(default)]
+pub struct KcpServerConfig {
+    #[garde(skip)]
+    pub enabled: bool,
+    /// "" = all IPv4 interfaces; otherwise one IPv4 address.
+    #[garde(custom(validate_kcp_bind))]
+    pub bind: String,
+    /// 0 = OS-assigned at server start.
+    #[garde(skip)]
+    pub udp_port: u16,
+    /// Delay before small datagrams are sent a second time; 0 disables.
+    #[garde(range(max = 200))]
+    pub dup_delay_ms: u16,
+    /// Only datagrams with at most this much plaintext are duplicated.
+    #[garde(range(max = 1166))]
+    pub dup_max_bytes: u16,
+}
+
+impl Default for KcpServerConfig {
+    fn default() -> Self {
+        KcpServerConfig {
+            enabled: false,
+            bind: String::new(),
+            udp_port: 0,
+            dup_delay_ms: 15,
+            dup_max_bytes: 300,
+        }
+    }
+}
+
+fn validate_kcp_bind(value: &str, _context: &()) -> garde::Result {
+    if value.is_empty() || value.parse::<std::net::Ipv4Addr>().is_ok() {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "must be empty or an IPv4 address (e.g. \"100.64.0.1\")",
+        ))
+    }
+}
+
+fn validate_udp_host(value: &str, _context: &()) -> garde::Result {
+    // Never passed to a shell or to ssh, but keep it a plain host name or
+    // IP literal so typos fail at load time.
+    let ok = value.is_empty()
+        || (value.len() <= 253
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')));
+    if ok {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "must be empty or a host name / IP address without spaces",
+        ))
     }
 }
 
@@ -998,14 +1113,41 @@ fn default_ssh_port() -> u16 {
 }
 
 /// A configured remote host for the command palette.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 pub struct RemoteHostConfig {
+    #[garde(skip)]
     pub name: String,
+    #[garde(skip)]
     pub host: String,
     #[serde(default = "default_remote_port")]
+    #[garde(skip)]
     pub port: u16,
     #[serde(default = "default_ssh_port")]
+    #[garde(skip)]
     pub ssh_port: u16,
+    /// Per-host transport override (`[remote] transport` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub transport: Option<RemoteTransport>,
+    /// Address to send UDP to when the SSH host name is not reachable
+    /// over UDP (jump hosts, ProxyCommand). Empty = derive from ssh.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[garde(custom(validate_udp_host))]
+    pub udp_host: String,
+}
+
+impl RemoteHostConfig {
+    /// A saved host with default transport settings.
+    pub fn new(name: &str, host: &str, port: u16, ssh_port: u16) -> Self {
+        RemoteHostConfig {
+            name: name.to_string(),
+            host: host.to_string(),
+            port,
+            ssh_port,
+            transport: None,
+            udp_host: String::new(),
+        }
+    }
 }
 
 // ── Session restore ─────────────────────────────────────────────────

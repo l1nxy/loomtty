@@ -543,4 +543,75 @@ mod tests {
             _ => panic!("expected Fixed variant"),
         }
     }
+
+    #[test]
+    fn remote_transport_defaults_are_safe() {
+        let c = LoomConfig::default();
+        assert!(!c.remote.kcp.enabled, "UDP must be opt-in on the server");
+        assert_eq!(c.remote.transport, RemoteTransport::Auto);
+        assert_eq!(c.remote.kcp_punch_timeout_ms, 3000);
+        assert_eq!(c.remote.kcp.udp_port, 0);
+        assert_eq!(c.remote.kcp.dup_delay_ms, 15);
+        assert_eq!(c.remote.kcp.dup_max_bytes, 300);
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn old_remote_config_without_kcp_fields_still_parses() {
+        let toml = "[remote]\nenabled = true\nport = 7890\n\n[[remote.hosts]]\nname = \"box\"\nhost = \"user@box\"\n";
+        let cfg: LoomConfig = toml::from_str(toml).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.remote.hosts[0].transport, None);
+        assert!(cfg.remote.hosts[0].udp_host.is_empty());
+        assert!(!cfg.remote.kcp.enabled);
+    }
+
+    #[test]
+    fn remote_kcp_fields_parse() {
+        let toml = "[remote]\ntransport = \"ssh\"\nkcp_punch_timeout_ms = 1500\n\n[remote.kcp]\nenabled = true\nbind = \"100.64.0.1\"\nudp_port = 40000\ndup_delay_ms = 0\n\n[[remote.hosts]]\nname = \"box\"\nhost = \"box\"\ntransport = \"kcp\"\nudp_host = \"10.0.0.5\"\n";
+        let cfg: LoomConfig = toml::from_str(toml).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.remote.transport, RemoteTransport::Ssh);
+        assert_eq!(cfg.remote.kcp_punch_timeout_ms, 1500);
+        assert!(cfg.remote.kcp.enabled);
+        assert_eq!(cfg.remote.kcp.udp_port, 40000);
+        assert_eq!(cfg.remote.hosts[0].transport, Some(RemoteTransport::Kcp));
+        assert_eq!(cfg.remote.hosts[0].udp_host, "10.0.0.5");
+        assert!(toml::from_str::<LoomConfig>("[remote]\ntransport = \"udp\"\n").is_err());
+    }
+
+    #[test]
+    fn remote_kcp_validation_bounds() {
+        let cases: &[(&str, fn(&mut LoomConfig))] = &[
+            ("kcp.bind=hostname", |c| {
+                c.remote.kcp.bind = "example".into()
+            }),
+            ("kcp.bind=ipv6", |c| c.remote.kcp.bind = "::1".into()),
+            ("dup_delay_ms=201", |c| c.remote.kcp.dup_delay_ms = 201),
+            ("dup_max_bytes=1167", |c| c.remote.kcp.dup_max_bytes = 1167),
+            ("punch_timeout=499", |c| c.remote.kcp_punch_timeout_ms = 499),
+            ("punch_timeout=30001", |c| {
+                c.remote.kcp_punch_timeout_ms = 30_001
+            }),
+            ("udp_host with space", |c| {
+                c.remote
+                    .hosts
+                    .push(RemoteHostConfig::new("a", "a", 7890, 22));
+                c.remote.hosts[0].udp_host = "a b".into();
+            }),
+        ];
+        for (label, mutate) in cases {
+            assert_validation_rejects(label, *mutate);
+        }
+        let mut ok = LoomConfig::default();
+        ok.remote.kcp.bind = "0.0.0.0".into();
+        ok.remote.kcp.dup_delay_ms = 200;
+        ok.remote.kcp.dup_max_bytes = 1166;
+        ok.remote.kcp_punch_timeout_ms = 500;
+        ok.remote
+            .hosts
+            .push(RemoteHostConfig::new("a", "a", 7890, 22));
+        ok.remote.hosts[0].udp_host = "fd00::1".into();
+        assert!(ok.validate().is_ok());
+    }
 }

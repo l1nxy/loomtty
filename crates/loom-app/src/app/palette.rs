@@ -857,6 +857,8 @@ mod tests {
             host: "active.example.com".into(),
             port: 7890,
             ssh_port: 22,
+            transport: None,
+            udp_host: String::new(),
         });
 
         model.open_session_palette();
@@ -889,6 +891,8 @@ mod tests {
             host: "bg.example.com".into(),
             port: 7890,
             ssh_port: 22,
+            transport: None,
+            udp_host: String::new(),
         });
 
         model.open_session_palette();
@@ -911,6 +915,8 @@ mod tests {
             host: "dev.example.com".into(),
             port: 7890,
             ssh_port: 22,
+            transport: None,
+            udp_host: String::new(),
         });
 
         model.open_session_palette();
@@ -932,6 +938,8 @@ mod tests {
             host: "dev.example.com".into(),
             port: 7890,
             ssh_port: 22,
+            transport: None,
+            udp_host: String::new(),
         });
 
         model.open_command_palette();
@@ -1189,6 +1197,8 @@ mod tests {
             host: "prod.example.com".into(),
             port: 7890,
             ssh_port: 22,
+            transport: None,
+            udp_host: String::new(),
         });
 
         model.open_session_palette();

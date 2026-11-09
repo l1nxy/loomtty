@@ -236,6 +236,8 @@ impl PendingSession {
             io: self.app.take().expect("app pipe present until activate"),
             done: self.done.take().expect("driver present until activate"),
             stats: self.stats.clone(),
+            // Server sessions close with their pipe or the hub's close_all.
+            closer: None,
         }
     }
 

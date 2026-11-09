@@ -23,7 +23,7 @@ pub mod testing;
 
 pub use bootstrap::{SessionParams, Status, UpgradeReply, UpgradeRequest};
 pub use client::{ClientEndpoint, EstablishError};
-pub use driver::{CloseReason, DriverStats, KcpStream};
+pub use driver::{CloseReason, DriverStats, KcpCloser, KcpStream};
 pub use hub::{HubConfig, PendingSession, UdpHub};
 pub use seal::SessionKey;
 

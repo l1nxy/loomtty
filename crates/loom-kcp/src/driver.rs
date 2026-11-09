@@ -98,8 +98,11 @@ pub struct DriverStats {
     pub datagrams_sent: AtomicU64,
     pub datagrams_received: AtomicU64,
     pub duplicates_sent: AtomicU64,
-    /// Datagrams that failed authentication or the replay check.
+    /// Datagrams that failed authentication or framing checks.
     pub dropped: AtomicU64,
+    /// Authentic-looking datagrams already seen (mostly our peer's
+    /// intentional duplicates) or older than the replay window.
+    pub replayed: AtomicU64,
     pub pings_sent: AtomicU64,
     /// Last PING/PONG round trip in microseconds (0 = none yet).
     pub rtt_us: AtomicU64,
@@ -146,6 +149,23 @@ pub struct KcpStream {
     /// sent CLOSE to the peer).
     pub done: JoinHandle<CloseReason>,
     pub stats: Arc<DriverStats>,
+    /// Ends the session explicitly (flush, then CLOSE to the peer). Closing
+    /// the pipe does the same, but only once every clone of both halves is
+    /// gone, which a task blocked elsewhere can delay indefinitely.
+    pub closer: Option<KcpCloser>,
+}
+
+/// Handle that asks a session's driver to close.
+pub struct KcpCloser(watch::Sender<bool>);
+
+impl KcpCloser {
+    pub fn new(tx: watch::Sender<bool>) -> KcpCloser {
+        KcpCloser(tx)
+    }
+
+    pub fn close(&self) {
+        let _ = self.0.send(true);
+    }
 }
 
 /// A freshly spawned driver.
@@ -347,6 +367,10 @@ impl Engine {
     fn on_datagram(&mut self, datagram: &[u8], from: SocketAddr) -> Option<CloseReason> {
         let opened = match self.opener.open(datagram) {
             Ok(o) => o,
+            Err(crate::seal::OpenError::Replayed) => {
+                self.stats.replayed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
             Err(e) => {
                 let n = self.stats.dropped.fetch_add(1, Ordering::Relaxed);
                 if n < 10 || n.is_power_of_two() {
@@ -461,12 +485,13 @@ impl Engine {
     fn log_stats(&self) {
         let s = &self.stats;
         log::info!(
-            "kcp session {:016x}: rtt={}ms sent={} recv={} dup={} dropped={} wait_snd={}",
+            "kcp session {:016x}: rtt={}ms sent={} recv={} dup_sent={} dup_or_replay_rx={} dropped={} wait_snd={}",
             self.cfg.session_id,
             s.rtt_us.load(Ordering::Relaxed) / 1000,
             s.datagrams_sent.load(Ordering::Relaxed),
             s.datagrams_received.load(Ordering::Relaxed),
             s.duplicates_sent.load(Ordering::Relaxed),
+            s.replayed.load(Ordering::Relaxed),
             s.dropped.load(Ordering::Relaxed),
             self.kcp.wait_snd(),
         );
@@ -617,7 +642,12 @@ async fn run(
             }
             _ = wait_shutdown(&mut shutdown) => {
                 shutdown = None;
-                closing = Some((Instant::now() + SHUTDOWN_FLUSH, CloseReason::Shutdown));
+                // Server: process shutdown (keep reading briefly so the final
+                // frame gets out). Client: the application asked to close.
+                closing = Some(match eng.cfg.role {
+                    Role::Server => (Instant::now() + SHUTDOWN_FLUSH, CloseReason::Shutdown),
+                    Role::Client => (Instant::now() + CLOSE_FLUSH, CloseReason::AppClosed),
+                });
             }
             _ = tokio::time::sleep_until(wake) => {}
         }

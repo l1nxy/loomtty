@@ -127,6 +127,7 @@ impl ClientEndpoint {
                 io: spawned.app,
                 done,
                 stats: spawned.stats,
+                closer: Some(crate::driver::KcpCloser::new(stop_tx)),
             }),
             Ok(Err(_)) => Err(EstablishError::Failed("driver ended".into())),
             Err(_) => {

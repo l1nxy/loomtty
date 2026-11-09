@@ -523,21 +523,19 @@ pub fn connect_remote(
                     ssh_port,
                     opts: &opts,
                 };
-                // Race the whole session against the cancel notify so Esc
-                // during "Connecting" takes effect immediately instead of
-                // waiting for an ssh timeout. Dropping the session future
-                // kills ssh (kill_on_drop) and closes any UDP session.
-                let reason = tokio::select! {
-                    r = remote_session(
-                        target,
-                        &viewport,
-                        msg_rx,
-                        event_tx.clone(),
-                        wake_proxy.clone(),
-                        flow_tx,
-                    ) => r,
-                    _ = cancel.notified() => DisconnectReason::Cancelled,
-                };
+                // `remote_session` races every phase against `cancel`, so Esc
+                // during "Connecting" takes effect immediately, and a live UDP
+                // session still gets to send CLOSE before this runtime ends.
+                let reason = remote_session(
+                    target,
+                    &viewport,
+                    msg_rx,
+                    event_tx.clone(),
+                    wake_proxy.clone(),
+                    flow_tx,
+                    &cancel,
+                )
+                .await;
                 let _ = event_tx.send(ServerEvent::Disconnected(reason));
                 if let Some(ref proxy) = wake_proxy {
                     let _ = proxy.send_event(());
@@ -588,7 +586,64 @@ async fn remote_session(
     event_tx: crossbeam_channel::Sender<ServerEvent>,
     wake_proxy: Option<EventLoopProxy<()>>,
     flow_tx: Sender<ClientMessage>,
+    cancel: &tokio::sync::Notify,
 ) -> DisconnectReason {
+    let spawn_started = std::time::Instant::now();
+    // Cancelling while connecting drops the future, which kills ssh
+    // (kill_on_drop) and stops any half-established UDP session.
+    let path = tokio::select! {
+        p = establish_data_path(target, spawn_started) => p,
+        _ = cancel.notified() => return DisconnectReason::Cancelled,
+    };
+    match path {
+        DataPath::Done(reason) => reason,
+        DataPath::Kcp(stream) => {
+            run_kcp_session(
+                stream, viewport, msg_rx, event_tx, wake_proxy, flow_tx, cancel,
+            )
+            .await
+        }
+        DataPath::Ssh(mut tunnel) => {
+            let (stdin, stdout) = tunnel.take_stdio();
+            let (proto_result, cancelled) = tokio::select! {
+                r = run_protocol_io(
+                    stdout,
+                    stdin,
+                    viewport,
+                    msg_rx,
+                    event_tx,
+                    wake_proxy,
+                    Some(flow_tx),
+                ) => (r, false),
+                _ = cancel.notified() => (Ok(()), true),
+            };
+            let (exit_status, stderr_trimmed) = tunnel.shutdown().await;
+            if cancelled {
+                return DisconnectReason::Cancelled;
+            }
+            classify_disconnect(
+                proto_result,
+                &stderr_trimmed,
+                exit_status,
+                spawn_started.elapsed(),
+            )
+        }
+    }
+}
+
+/// Where the loomtty protocol of a remote connection will run.
+enum DataPath {
+    Kcp(loom_kcp::KcpStream),
+    Ssh(SshTunnel),
+    /// The attempt already failed with this reason.
+    Done(DisconnectReason),
+}
+
+/// Spawn ssh and, unless the transport is `ssh`, offer the UDP upgrade.
+async fn establish_data_path(
+    target: RemoteTarget<'_>,
+    spawn_started: std::time::Instant,
+) -> DataPath {
     use crate::remote_kcp::{cache_key, effective_transport, remember_fallback};
     use loom_config::schema::RemoteTransport;
 
@@ -603,93 +658,74 @@ async fn remote_session(
             crate::remote_kcp::resolve_udp_targets(&host, ssh_port, udp_host.as_deref()).await
         })
     });
-    let spawn_started = std::time::Instant::now();
-    let mut tunnel =
-        match SshTunnel::spawn(target.host, target.remote_port, target.ssh_port, &[]).await {
-            Ok(t) => t,
-            Err(e) => return ssh_spawn_reason(e),
-        };
-
-    if let Some(udp_targets) = udp_targets {
-        let udp_targets = udp_targets.await.unwrap_or_default();
-        let negotiated = {
-            let stdin = tunnel.stdin.as_mut().expect("stdio present");
-            let stdout = tunnel.stdout.as_mut().expect("stdio present");
-            negotiate_kcp(stdin, stdout, &udp_targets, target.opts, mode, &key).await
-        };
-        match negotiated {
-            Negotiated::Kcp(stream) => {
-                let (_exit, _stderr) = tunnel
-                    .close_gracefully(std::time::Duration::from_secs(3))
-                    .await;
-                log::info!(
-                    "remote {}: data path on UDP (KCP), established in {} ms",
-                    target.host,
-                    spawn_started.elapsed().as_millis()
-                );
-                return run_kcp_session(stream, viewport, msg_rx, event_tx, wake_proxy, flow_tx)
-                    .await;
+    let spawn = || SshTunnel::spawn(target.host, target.remote_port, target.ssh_port, &[]);
+    let mut tunnel = match spawn().await {
+        Ok(t) => t,
+        Err(e) => return DataPath::Done(ssh_spawn_reason(e)),
+    };
+    let Some(udp_targets) = udp_targets else {
+        return DataPath::Ssh(tunnel);
+    };
+    let udp_targets = udp_targets.await.unwrap_or_default();
+    let negotiated = {
+        let stdin = tunnel.stdin.as_mut().expect("stdio present");
+        let stdout = tunnel.stdout.as_mut().expect("stdio present");
+        negotiate_kcp(stdin, stdout, &udp_targets, target.opts, mode, &key).await
+    };
+    match negotiated {
+        Negotiated::Kcp(stream) => {
+            let _ = tunnel
+                .close_gracefully(std::time::Duration::from_secs(3))
+                .await;
+            log::info!(
+                "remote {}: data path on UDP (KCP), established in {} ms",
+                target.host,
+                spawn_started.elapsed().as_millis()
+            );
+            DataPath::Kcp(stream)
+        }
+        Negotiated::Stream => {
+            log::info!("remote {}: data path on the SSH stream", target.host);
+            DataPath::Ssh(tunnel)
+        }
+        Negotiated::Unavailable(why) => {
+            let (_exit, stderr) = tunnel.shutdown().await;
+            DataPath::Done(
+                classify_ssh_stderr(&stderr).unwrap_or(DisconnectReason::TransportUnavailable(why)),
+            )
+        }
+        Negotiated::ClosedBeforeReply => {
+            let (exit, stderr) = tunnel.shutdown().await;
+            if let Some(reason) = classify_ssh_stderr(&stderr) {
+                return DataPath::Done(reason);
             }
-            Negotiated::Stream => {
-                log::info!("remote {}: data path on the SSH stream", target.host);
+            if exit.is_some_and(|s| !s.success()) && !stderr.is_empty() {
+                return DataPath::Done(classify_disconnect(
+                    Ok(()),
+                    &stderr,
+                    exit,
+                    spawn_started.elapsed(),
+                ));
             }
-            Negotiated::Unavailable(why) => {
-                let (_exit, stderr) = tunnel.shutdown().await;
-                if let Some(reason) = classify_ssh_stderr(&stderr) {
-                    return reason;
-                }
-                return DisconnectReason::TransportUnavailable(why);
+            if mode == RemoteTransport::Kcp {
+                return DataPath::Done(DisconnectReason::TransportUnavailable(
+                    "the server closed the connection on the upgrade request \
+                     (a loomtty-server without KCP support?)"
+                        .into(),
+                ));
             }
-            Negotiated::ClosedBeforeReply => {
-                let (exit, stderr) = tunnel.shutdown().await;
-                if let Some(reason) = classify_ssh_stderr(&stderr) {
-                    return reason;
-                }
-                if exit.is_some_and(|s| !s.success()) && !stderr.is_empty() {
-                    return classify_disconnect(Ok(()), &stderr, exit, spawn_started.elapsed());
-                }
-                if mode == RemoteTransport::Kcp {
-                    return DisconnectReason::TransportUnavailable(
-                        "the server closed the connection on the upgrade request \
-                         (a loomtty-server without KCP support?)"
-                            .into(),
-                    );
-                }
-                // A server that predates the upgrade: plain ssh from now on.
-                log::info!(
-                    "remote {}: server does not support the UDP transport; using SSH",
-                    target.host
-                );
-                remember_fallback(&key);
-                tunnel =
-                    match SshTunnel::spawn(target.host, target.remote_port, target.ssh_port, &[])
-                        .await
-                    {
-                        Ok(t) => t,
-                        Err(e) => return ssh_spawn_reason(e),
-                    };
+            // A server that predates the upgrade: plain ssh from now on.
+            log::info!(
+                "remote {}: server does not support the UDP transport; using SSH",
+                target.host
+            );
+            remember_fallback(&key);
+            match spawn().await {
+                Ok(t) => DataPath::Ssh(t),
+                Err(e) => DataPath::Done(ssh_spawn_reason(e)),
             }
         }
     }
-
-    let (stdin, stdout) = tunnel.take_stdio();
-    let proto_result = run_protocol_io(
-        stdout,
-        stdin,
-        viewport,
-        msg_rx,
-        event_tx,
-        wake_proxy,
-        Some(flow_tx),
-    )
-    .await;
-    let (exit_status, stderr_trimmed) = tunnel.shutdown().await;
-    classify_disconnect(
-        proto_result,
-        &stderr_trimmed,
-        exit_status,
-        spawn_started.elapsed(),
-    )
 }
 
 /// Offer the UDP upgrade on a fresh tunnel. `mode` is `Auto` or `Kcp`.
@@ -791,17 +827,31 @@ async fn run_kcp_session(
     event_tx: crossbeam_channel::Sender<ServerEvent>,
     wake_proxy: Option<EventLoopProxy<()>>,
     flow_tx: Sender<ClientMessage>,
+    cancel: &tokio::sync::Notify,
 ) -> DisconnectReason {
     let mut done = stream.done;
+    let closer = stream.closer;
     let (r, w) = tokio::io::split(stream.io);
-    let proto = run_protocol_io(r, w, viewport, msg_rx, event_tx, wake_proxy, Some(flow_tx)).await;
-    // The pipe halves are gone: a live driver now flushes and sends CLOSE.
+    let (proto, cancelled) = tokio::select! {
+        r = run_protocol_io(r, w, viewport, msg_rx, event_tx, wake_proxy, Some(flow_tx)) => (r, false),
+        _ = cancel.notified() => (Ok(()), true),
+    };
+    // Ask the driver to flush and send CLOSE (the pipe alone is not enough:
+    // the protocol writer task may still hold its half while blocked on the
+    // UI channel). Wait for it, bounded, so the server does not have to
+    // time the session out after this runtime ends.
+    if let Some(closer) = &closer {
+        closer.close();
+    }
     let close = tokio::time::timeout(std::time::Duration::from_millis(2500), &mut done)
         .await
         .ok()
         .and_then(|r| r.ok());
     if let Some(reason) = close {
         log::info!("UDP session ended: {reason:?}");
+    }
+    if cancelled {
+        return DisconnectReason::Cancelled;
     }
     kcp_disconnect_reason(proto, close)
 }

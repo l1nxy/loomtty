@@ -137,7 +137,7 @@ struct SshTunnel {
 }
 
 impl SshTunnel {
-    /// Spawn `ssh -p PORT -W localhost:REMOTE [extra_opts…] -- HOST` with
+    /// Spawn `ssh -p PORT -W 127.0.0.1:REMOTE [extra_opts…] -- HOST` with
     /// all three std streams piped. `extra_opts` is forwarded verbatim
     /// between the base forwarding flags and the `--` separator.
     async fn spawn(
@@ -148,7 +148,10 @@ impl SshTunnel {
     ) -> io::Result<Self> {
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.args(["-p", &ssh_port.to_string()])
-            .args(["-W", &format!("localhost:{remote_port}")])
+            // The remote listener binds 127.0.0.1 only. `localhost` may resolve
+            // to ::1 first on the remote, and some sshd builds (Win32-OpenSSH)
+            // then fail the forward without trying 127.0.0.1.
+            .args(["-W", &format!("127.0.0.1:{remote_port}")])
             .args(extra_opts)
             .arg("--")
             .arg(host)
@@ -193,9 +196,26 @@ impl SshTunnel {
     /// exit status alongside the trimmed tail. Invariant: after this returns,
     /// no background resources from this tunnel are still running.
     async fn shutdown(mut self) -> (Option<std::process::ExitStatus>, String) {
+        self.shutdown_inner().await
+    }
+
+    /// Close our end of the tunnel and give ssh `grace` to deliver what we
+    /// already wrote and exit on its own (the server closes the forwarded
+    /// connection after reading it), then shut down as usual. Used after
+    /// Select('K'): killing ssh right after writing could lose that byte.
+    async fn close_gracefully(
+        mut self,
+        grace: std::time::Duration,
+    ) -> (Option<std::process::ExitStatus>, String) {
+        drop(self.stdin.take());
+        let _ = tokio::time::timeout(grace, self.child.wait()).await;
+        self.shutdown_inner().await
+    }
+
+    async fn shutdown_inner(&mut self) -> (Option<std::process::ExitStatus>, String) {
         let _ = self.child.kill().await;
         let exit_status = self.child.wait().await.ok();
-        let _ = self.stderr_task.await;
+        let _ = (&mut self.stderr_task).await;
         let snapshot = self.tail.snapshot();
         (exit_status, snapshot.trim().to_string())
     }
@@ -599,7 +619,9 @@ async fn remote_session(
         };
         match negotiated {
             Negotiated::Kcp(stream) => {
-                let (_exit, _stderr) = tunnel.shutdown().await;
+                let (_exit, _stderr) = tunnel
+                    .close_gracefully(std::time::Duration::from_secs(3))
+                    .await;
                 log::info!(
                     "remote {}: data path on UDP (KCP), established in {} ms",
                     target.host,

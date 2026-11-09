@@ -996,6 +996,22 @@ impl App {
     /// most-recent, then `"default"`). The palette stays open in loading
     /// state until the query result arrives.
     pub fn connect_remote_from_input(&mut self, input: &str) {
+        // A saved `[[remote.hosts]]` entry typed by name or by its exact
+        // host connects with that entry's ports, same as picking its row.
+        let typed = input.trim();
+        if let Some(saved) = self
+            .core
+            .config
+            .remote
+            .hosts
+            .iter()
+            .find(|h| h.name == typed || h.host == typed)
+            .cloned()
+        {
+            self.start_remote_auto_connect(saved.host, saved.port, saved.ssh_port);
+            return;
+        }
+
         let target = match crate::remote_validate::parse_input(input, 22) {
             Ok(t) => t,
             Err(e) => {
@@ -1013,7 +1029,17 @@ impl App {
             Some(u) => format!("{u}@{}", target.host),
             None => target.host,
         };
-        let port = loom_protocol::transport::DEFAULT_REMOTE_PORT;
+        // `host:N` in the prompt is the SSH port; the loomtty port comes from
+        // a saved entry for this host when there is one.
+        let port = self
+            .core
+            .config
+            .remote
+            .hosts
+            .iter()
+            .find(|h| h.host == host_arg)
+            .map(|h| h.port)
+            .unwrap_or(loom_protocol::transport::DEFAULT_REMOTE_PORT);
         self.start_remote_auto_connect(host_arg, port, target.ssh_port);
     }
 

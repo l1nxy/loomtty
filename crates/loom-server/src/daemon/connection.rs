@@ -60,7 +60,7 @@ pub(crate) async fn graceful_shutdown(state: &Arc<Mutex<Server>>) {
 /// Ensures client is removed from server state. Safe to call multiple times.
 pub(crate) async fn cleanup_client(state: &Arc<Mutex<Server>>, client_id: u64) {
     let mut s = state.lock().await;
-    if s.clients.remove(&client_id).is_some() {
+    if s.remove_client(client_id) {
         log::info!("client {client_id} disconnected");
     }
     // Drop any `run-command --wait` registrations this client owned, so a
@@ -503,11 +503,18 @@ pub(crate) async fn handle_client<R, W>(
                                 s.send_full_pane_sync(cid, &sync);
                             }
                             ServerResponse::RemoveClient(cid) => {
-                                s.clients.remove(&cid);
+                                s.remove_client(cid);
                                 log::info!("client {cid} detached");
                                 if cid == client_id {
                                     return;
                                 }
+                            }
+                            ServerResponse::StartPeerWaitTimer {
+                                name,
+                                token,
+                                deadline,
+                            } => {
+                                super::server::spawn_peer_wait_timer(&state, name, token, deadline);
                             }
                             ServerResponse::ShutdownServer => {
                                 drop(s);

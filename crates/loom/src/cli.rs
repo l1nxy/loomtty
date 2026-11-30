@@ -105,6 +105,17 @@ pub enum Command {
         json: bool,
     },
 
+    /// Agent mailboxes: send and receive messages between named peers on
+    /// this machine or on a saved `[[remote.hosts]]` machine
+    Peer {
+        #[command(subcommand)]
+        subcommand: PeerCommand,
+
+        /// Print the server's reply as JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
+
     /// Layout template management
     #[command(visible_alias = "tpl")]
     Template {
@@ -207,6 +218,74 @@ pub enum MsgCommand {
     /// the signal that shell integration isn't active in this pane.
     ListPrompts { session_name: String, pane_id: u64 },
 }
+
+#[derive(Subcommand, Debug)]
+pub enum PeerCommand {
+    /// Send a message to a mailbox
+    ///
+    /// The body is read from `-f FILE`, else from stdin. Prints the
+    /// delivery status and the new message id.
+    Send {
+        /// Recipient: `name` (this machine) or `host:name`, where `host` is
+        /// a saved `[[remote.hosts]]` name or this machine's `[peer] host`
+        to: String,
+        /// Your mailbox name (default: $LOOM_PEER_NAME)
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Subject line (default: the first non-empty line of the body)
+        #[arg(short, long)]
+        subject: Option<String>,
+        /// Read the body from FILE instead of stdin
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: Option<std::path::PathBuf>,
+        /// Id of the message this one answers (continues its thread)
+        #[arg(long, value_name = "ID")]
+        reply_to: Option<String>,
+    },
+    /// Take the messages queued in your mailbox
+    ///
+    /// Exit status: 0 messages printed, 3 mailbox empty or timed out,
+    /// 4 a newer `recv --wait` for the same name took over, 1 error.
+    Recv {
+        /// Your mailbox name on this machine
+        name: String,
+        /// Wait until a message arrives instead of returning at once
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up after SECS seconds (exit status 3)
+        #[arg(
+            long,
+            value_name = "SECS",
+            requires = "wait",
+            value_parser = clap::value_parser!(u64).range(1..=MAX_PEER_TIMEOUT_SECS)
+        )]
+        timeout: Option<u64>,
+    },
+    /// List the mailboxes on this machine or on HOST
+    Ls {
+        /// A saved `[[remote.hosts]]` name (default: this machine)
+        host: Option<String>,
+    },
+    /// Show recent messages of a mailbox (default: every mailbox on this
+    /// machine)
+    Log {
+        /// `name` or `host:name`
+        #[arg(value_name = "[HOST:]NAME")]
+        address: Option<String>,
+        /// Number of entries to show (newest)
+        #[arg(
+            short = 'n',
+            long = "limit",
+            default_value_t = 20,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        limit: u32,
+    },
+}
+
+/// Upper bound for `peer recv --timeout` (one week), so the millisecond
+/// value sent to the server cannot overflow.
+pub const MAX_PEER_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Subcommand, Debug)]
 pub enum TemplateCommand {
@@ -325,6 +404,38 @@ pub fn resolve(cli: Cli) -> CliCommand {
                 json,
             }
         }
+        Some(Command::Peer { subcommand, json }) => {
+            let sub = match subcommand {
+                PeerCommand::Send {
+                    to,
+                    from,
+                    subject,
+                    file,
+                    reply_to,
+                } => PeerSubcommand::Send {
+                    to,
+                    from,
+                    subject,
+                    file,
+                    reply_to,
+                },
+                PeerCommand::Recv {
+                    name,
+                    wait,
+                    timeout,
+                } => PeerSubcommand::Recv {
+                    name,
+                    wait,
+                    timeout_secs: timeout,
+                },
+                PeerCommand::Ls { host } => PeerSubcommand::Ls { host },
+                PeerCommand::Log { address, limit } => PeerSubcommand::Log { address, limit },
+            };
+            CliCommand::Peer {
+                subcommand: sub,
+                json,
+            }
+        }
         Some(Command::Template { subcommand }) => {
             let sub = match subcommand {
                 TemplateCommand::List => TemplateSubcommand::List,
@@ -398,6 +509,10 @@ pub enum CliCommand {
         subcommand: MsgSubcommand,
         json: bool,
     },
+    Peer {
+        subcommand: PeerSubcommand,
+        json: bool,
+    },
     Template {
         subcommand: TemplateSubcommand,
     },
@@ -453,6 +568,29 @@ pub enum MsgSubcommand {
     ListPrompts {
         session_name: String,
         pane_id: u64,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerSubcommand {
+    Send {
+        to: String,
+        from: Option<String>,
+        subject: Option<String>,
+        file: Option<std::path::PathBuf>,
+        reply_to: Option<String>,
+    },
+    Recv {
+        name: String,
+        wait: bool,
+        timeout_secs: Option<u64>,
+    },
+    Ls {
+        host: Option<String>,
+    },
+    Log {
+        address: Option<String>,
+        limit: u32,
     },
 }
 
@@ -565,6 +703,132 @@ mod tests {
         );
         assert!(
             matches!(parse(&["rm", "old"]), CliCommand::Delete { session_name } if session_name == "old")
+        );
+    }
+
+    fn parse_peer(args: &[&str]) -> (PeerSubcommand, bool) {
+        let mut full = vec!["peer"];
+        full.extend_from_slice(args);
+        match parse(&full) {
+            CliCommand::Peer { subcommand, json } => (subcommand, json),
+            other => panic!("expected a peer command, got {other:?}"),
+        }
+    }
+
+    fn peer_parse_error(args: &[&str]) -> clap::error::ErrorKind {
+        let mut full = vec!["loomtty", "peer"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full)
+            .expect_err("parse should fail")
+            .kind()
+    }
+
+    #[test]
+    fn peer_send_flags() {
+        let (sub, json) = parse_peer(&[
+            "send",
+            "build:builder",
+            "--from",
+            "main",
+            "-s",
+            "hello",
+            "-f",
+            "notes.md",
+            "--reply-to",
+            "k3f9a2-x81mqd",
+            "--json",
+        ]);
+        assert!(json);
+        assert_eq!(
+            sub,
+            PeerSubcommand::Send {
+                to: "build:builder".into(),
+                from: Some("main".into()),
+                subject: Some("hello".into()),
+                file: Some("notes.md".into()),
+                reply_to: Some("k3f9a2-x81mqd".into()),
+            }
+        );
+        let (sub, json) = parse_peer(&["send", "builder"]);
+        assert!(!json);
+        assert_eq!(
+            sub,
+            PeerSubcommand::Send {
+                to: "builder".into(),
+                from: None,
+                subject: None,
+                file: None,
+                reply_to: None,
+            }
+        );
+    }
+
+    #[test]
+    fn peer_recv_flags() {
+        assert_eq!(
+            parse_peer(&["recv", "main"]).0,
+            PeerSubcommand::Recv {
+                name: "main".into(),
+                wait: false,
+                timeout_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_peer(&["recv", "main", "--wait", "--timeout", "30"]).0,
+            PeerSubcommand::Recv {
+                name: "main".into(),
+                wait: true,
+                timeout_secs: Some(30),
+            }
+        );
+    }
+
+    #[test]
+    fn peer_recv_timeout_needs_wait_and_a_positive_value() {
+        use clap::error::ErrorKind;
+        assert_eq!(
+            peer_parse_error(&["recv", "main", "--timeout", "5"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            peer_parse_error(&["recv", "main", "--wait", "--timeout", "0"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            peer_parse_error(&["recv", "--wait"]),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn peer_ls_and_log() {
+        assert_eq!(parse_peer(&["ls"]).0, PeerSubcommand::Ls { host: None });
+        assert_eq!(
+            parse_peer(&["ls", "build", "--json"]),
+            (
+                PeerSubcommand::Ls {
+                    host: Some("build".into())
+                },
+                true
+            )
+        );
+        assert_eq!(
+            parse_peer(&["log"]).0,
+            PeerSubcommand::Log {
+                address: None,
+                limit: 20
+            }
+        );
+        assert_eq!(
+            parse_peer(&["log", "build:builder", "-n", "5"]).0,
+            PeerSubcommand::Log {
+                address: Some("build:builder".into()),
+                limit: 5
+            }
+        );
+        assert_eq!(
+            peer_parse_error(&["log", "-n", "0"]),
+            clap::error::ErrorKind::ValueValidation
         );
     }
 }

@@ -557,6 +557,26 @@ mod tests {
     }
 
     #[test]
+    fn peer_host_defaults_empty_and_follows_the_name_rule() {
+        let c = LoomConfig::default();
+        assert_eq!(c.peer.host, "");
+        assert!(c.validate().is_ok());
+
+        let cfg: LoomConfig = toml::from_str("[peer]\nhost = \"laptop\"\n").unwrap();
+        assert_eq!(cfg.peer.host, "laptop");
+        assert!(cfg.validate().is_ok());
+
+        for bad in ["Laptop", "my host", "a:b", "con", "-x", "主机", "a\n---"] {
+            let mut c = LoomConfig::default();
+            c.peer.host = bad.to_string();
+            assert!(
+                c.validate().is_err(),
+                "[peer] host = {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn old_remote_config_without_kcp_fields_still_parses() {
         let toml = "[remote]\nenabled = true\nport = 7890\n\n[[remote.hosts]]\nname = \"box\"\nhost = \"user@box\"\n";
         let cfg: LoomConfig = toml::from_str(toml).unwrap();

@@ -588,7 +588,11 @@ impl App {
                     | ServerEvent::Control(ServerMessage::CommandResult { .. })
                     | ServerEvent::Control(ServerMessage::LayoutReply { .. })
                     | ServerEvent::Control(ServerMessage::PaneCapture { .. })
-                    | ServerEvent::Control(ServerMessage::PromptListReply { .. }) => {
+                    | ServerEvent::Control(ServerMessage::PromptListReply { .. })
+                    | ServerEvent::Control(ServerMessage::PeerSendResult { .. })
+                    | ServerEvent::Control(ServerMessage::PeerMessages { .. })
+                    | ServerEvent::Control(ServerMessage::PeerListReply { .. })
+                    | ServerEvent::Control(ServerMessage::PeerLogReply { .. }) => {
                         // Control-channel-only replies (sent to `__control__`
                         // clients in response to `loomtty msg …`). The GUI
                         // client should never receive these; if it does

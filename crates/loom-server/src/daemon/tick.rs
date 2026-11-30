@@ -253,7 +253,7 @@ pub(crate) async fn run_tick_loop(
                             }
                         }
                         for cid in session_clients {
-                            s.clients.remove(&cid);
+                            s.remove_client(cid);
                         }
                     }
 
@@ -579,7 +579,7 @@ pub(crate) async fn run_tick_loop(
                     "disconnecting client {id}: no write progress for {}s",
                     super::client::STALL_TIMEOUT.as_secs()
                 );
-                s.clients.remove(&id);
+                s.remove_client(id);
             }
 
             // Idle shutdown: start a deadline when all sessions/clients are gone.

@@ -269,3 +269,10 @@ allowed_origins = []
 # the token (only `/ws` is authenticated), so put ONLY the public web
 # bundle here — never secrets.
 static_dir = ""
+
+# Peer mailboxes (`loomtty peer`). `host` is this machine's name in peer
+# addresses (`host:name`); other machines reach it under the same name
+# in their [[remote.hosts]]. Empty = mailboxes on this machine only
+# (sending to another machine is refused until it is set).
+[peer]
+host = ""

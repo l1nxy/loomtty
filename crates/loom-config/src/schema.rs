@@ -46,6 +46,8 @@ pub struct LoomConfig {
     pub prediction: PredictionConfig,
     #[garde(dive)]
     pub web: WebConfig,
+    #[garde(dive)]
+    pub peer: PeerConfig,
 }
 
 /// Controls when ligatures are applied during shaping.
@@ -1186,6 +1188,26 @@ impl Default for ServerConfig {
             idle_timeout_secs: 300,
         }
     }
+}
+
+// ── Peer mailboxes (`loomtty peer`) ────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate)]
+#[serde(default)]
+pub struct PeerConfig {
+    /// This machine's name in peer addresses (`host:name`); other
+    /// machines reach it under the same name in their `[[remote.hosts]]`.
+    /// Empty = unset: local mailboxes still work, sending to another
+    /// machine is refused because the recipient could not reply.
+    #[garde(custom(validate_peer_host))]
+    pub host: String,
+}
+
+fn validate_peer_host(value: &str, _context: &()) -> garde::Result {
+    if value.is_empty() {
+        return Ok(());
+    }
+    loom_session::names::validate_peer_name(value).map_err(garde::Error::new)
 }
 
 // ── Input prediction (Mosh-style speculative echo) ────────────────

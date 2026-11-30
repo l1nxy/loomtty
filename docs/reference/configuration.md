@@ -30,6 +30,7 @@ friendly introduction see [Configuration](/guide/configuration).
 | [`[server]`](#server) | Daemon idle timeout |
 | [`[prediction]`](#prediction) | Mosh-style predictive echo |
 | [`[web]`](#web) | Browser gateway |
+| [`[peer]`](#peer) | Name of this machine for `loomtty peer` |
 | [`[keys]`](#keys) | Leader and keybindings |
 | [`[theme]`](#theme) | Colors and presets |
 
@@ -320,6 +321,24 @@ Browser gateway — disabled by default. The easiest way to enable it is the
 - `static_dir` is served **without** the token, so put only the public web
   bundle there — never secrets.
 :::
+
+## `[peer]`
+
+Agent mailboxes (`loomtty peer`). A mailbox on this machine is addressed by its
+bare name; a mailbox on another machine by `host:name`.
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `host` | string | `""` | This machine's name in peer addresses. Use the name the other machines give it in their `[[remote.hosts]]`. Same rule as session names (lowercase letters, digits, `-`; max 64), and not a Windows device name (`con`, `nul`, `com1`, …). Empty = local mailboxes only: messages to another machine are refused, because the recipient could not reply. |
+
+```toml
+[peer]
+host = "laptop"
+```
+
+`loomtty-server` reads `host` when it starts: restart it after changing the
+value. (The `loomtty peer` command reads it on every call, so until the
+restart the two disagree about which senders are local.)
 
 ## `[keys]`
 

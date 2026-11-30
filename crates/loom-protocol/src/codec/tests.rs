@@ -912,6 +912,106 @@ async fn read_frame_rejects_oversized_payload() {
     assert!(err.to_string().contains("frame too large"));
 }
 
+#[test]
+fn frame_server_msg_refuses_oversized_payload() {
+    let limit = MAX_CONTROL_FRAME_LEN as usize;
+    let msg_with_body = |len: usize| ServerMessage::PeerMessages {
+        messages: vec![PeerMessage {
+            body: "x".repeat(len),
+            ..sample_peer_message()
+        }],
+        remaining: 0,
+        reason: PeerRecvReason::Messages,
+    };
+    let overhead = rmp_serde::to_vec(&msg_with_body(0)).unwrap().len();
+    // A str header grows from 1 to 5 bytes above 64 KiB.
+    let fits = msg_with_body(limit - overhead - 4);
+    let too_big = msg_with_body(limit - overhead - 3);
+    assert_eq!(rmp_serde::to_vec(&fits).unwrap().len(), limit);
+    assert_eq!(rmp_serde::to_vec(&too_big).unwrap().len(), limit + 1);
+
+    let frame = frame_server_msg(&fits).expect("payload at the limit is framed");
+    assert_eq!(frame.len(), 5 + limit);
+    assert!(frame_server_msg(&too_big).is_none());
+
+    let mut buf = vec![0xAA];
+    assert!(!frame_server_msg_into(&mut buf, &too_big));
+    assert_eq!(buf, vec![0xAA], "buffer untouched on refusal");
+    assert!(frame_server_msg_into(&mut buf, &fits));
+    assert_eq!(buf, frame);
+}
+
+#[tokio::test]
+async fn encode_msgs_refuse_oversized_payload() {
+    let body = "x".repeat(MAX_CONTROL_FRAME_LEN as usize);
+    let mut out = Vec::new();
+    let err = encode_server_msg(
+        &mut out,
+        &ServerMessage::Error {
+            message: body.clone(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let err = encode_client_msg(
+        &mut out,
+        &ClientMessage::PeerSend {
+            to: "a".to_string(),
+            from: "b".to_string(),
+            subject: String::new(),
+            body,
+            reply_to: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(out.is_empty(), "nothing written for a refused frame");
+}
+
+#[test]
+fn peer_message_survives_msgpack_roundtrip() {
+    let msg = sample_peer_message();
+    let bytes = rmp_serde::to_vec(&msg).unwrap();
+    let back: PeerMessage = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(back, msg);
+}
+
+#[test]
+fn pack_version_orders_numerically() {
+    assert_eq!(pack_version(0, 3, 0), 0x0003_0000);
+    assert_eq!(MIN_PEER_VERSION, pack_version(0, 3, 0));
+    assert!(pack_version(0, 2, 65535) < MIN_PEER_VERSION);
+    assert!(pack_version(0, 10, 0) > MIN_PEER_VERSION);
+    assert!(pack_version(1, 0, 0) > pack_version(0, 255, 65535));
+    assert_eq!(unpack_version(pack_version(0, 10, 2)), "0.10.2");
+    assert!(
+        parse_pkg_version() >= MIN_PEER_VERSION,
+        "this build must speak the peer protocol"
+    );
+}
+
+#[tokio::test]
+async fn read_server_hello_version_returns_raw_version() {
+    let mut buf = Vec::new();
+    write_server_hello(&mut buf).await.unwrap();
+    let (compat, version) = read_server_hello_version(&mut &buf[..]).await.unwrap();
+    assert!(matches!(compat, VersionCompat::Exact(_)));
+    assert_eq!(version, parse_pkg_version());
+
+    // An older minor version (e.g. a pre-peer server) is still accepted
+    // by the handshake; the caller compares the raw number.
+    let local = parse_pkg_version();
+    let older = pack_version((local >> 24) as u8, 2, 1);
+    let mut hello = [0u8; SERVER_HELLO_LEN];
+    hello[0..4].copy_from_slice(b"LOOM");
+    hello[4..8].copy_from_slice(&older.to_le_bytes());
+    let (_, version) = read_server_hello_version(&mut &hello[..]).await.unwrap();
+    assert_eq!(version, older);
+    assert!(version < MIN_PEER_VERSION);
+}
+
 fn sample_layout_state() -> LayoutState {
     LayoutState {
         workspaces: vec![WorkspaceState {
@@ -967,6 +1067,21 @@ fn sample_pane_detail_info() -> PaneDetailInfo {
         workspace_idx: 1,
         column_idx: 2,
         tile_idx: 0,
+    }
+}
+
+fn sample_peer_message() -> PeerMessage {
+    PeerMessage {
+        id: "k3f9a2-x81mqd".to_string(),
+        thread: "k3f9a2".to_string(),
+        from: "build:builder".to_string(),
+        to: "main".to_string(),
+        subject: "构建结果: ok".to_string(),
+        reply_to: Some("k3f9a2-000000".to_string()),
+        sent_ms: 1_764_492_012_345,
+        delivered_ms: 1_764_492_012_400,
+        path: r"C:\state\mail\main\seen\1764492012345-k3f9a2-x81mqd.md".to_string(),
+        body: "line 1\r\nline 2 — ✓\n\n=== [7f3a] end\n".to_string(),
     }
 }
 
@@ -1064,6 +1179,51 @@ async fn frame_roundtrip_server_message_variants() {
         },
         ServerMessage::TemplateSaved {
             template_name: "dev".to_string(),
+        },
+        ServerMessage::PeerSendResult {
+            id: "k3f9a2-x81mqd".to_string(),
+            thread: "k3f9a2".to_string(),
+            status: PeerDelivery::Delivered,
+        },
+        ServerMessage::PeerSendResult {
+            id: "k3f9a2-x81mqd".to_string(),
+            thread: "k3f9a2".to_string(),
+            status: PeerDelivery::Queued {
+                unread: 4,
+                last_seen_ms: None,
+            },
+        },
+        ServerMessage::PeerMessages {
+            messages: vec![sample_peer_message()],
+            remaining: 2,
+            reason: PeerRecvReason::Messages,
+        },
+        ServerMessage::PeerMessages {
+            messages: vec![],
+            remaining: 0,
+            reason: PeerRecvReason::Timeout,
+        },
+        ServerMessage::PeerListReply {
+            host: String::new(),
+            peers: vec![PeerInfo {
+                name: "main".to_string(),
+                waiting: true,
+                unread: 1,
+                last_seen_ms: Some(1_764_492_012_345),
+            }],
+        },
+        ServerMessage::PeerLogReply {
+            entries: vec![PeerLogEntry {
+                id: "k3f9a2-x81mqd".to_string(),
+                thread: "k3f9a2".to_string(),
+                from: "main".to_string(),
+                to: "reviewer".to_string(),
+                subject: "s".to_string(),
+                sent_ms: 1,
+                delivered_ms: None,
+                state: PeerMsgState::Queued,
+                path: "/m/reviewer/new/0000000000001-k3f9a2-x81mqd.md".to_string(),
+            }],
         },
     ];
 
@@ -1185,6 +1345,39 @@ async fn frame_roundtrip_client_message_variants() {
         },
         ClientMessage::ListTemplates,
         ClientMessage::ListSessions { all: true },
+        ClientMessage::PeerSend {
+            to: "reviewer".to_string(),
+            from: "laptop:main".to_string(),
+            subject: "please review".to_string(),
+            body: "# Notes\n\n中文 ✓\n".to_string(),
+            reply_to: None,
+        },
+        ClientMessage::PeerSend {
+            to: "main".to_string(),
+            from: "reviewer".to_string(),
+            subject: String::new(),
+            body: String::new(),
+            reply_to: Some("k3f9a2-x81mqd".to_string()),
+        },
+        ClientMessage::PeerRecv {
+            name: "main".to_string(),
+            wait: true,
+            timeout_ms: Some(30_000),
+        },
+        ClientMessage::PeerRecv {
+            name: "main".to_string(),
+            wait: false,
+            timeout_ms: None,
+        },
+        ClientMessage::PeerList,
+        ClientMessage::PeerLog {
+            name: Some("main".to_string()),
+            limit: 20,
+        },
+        ClientMessage::PeerLog {
+            name: None,
+            limit: 0,
+        },
     ];
 
     for msg in cases {

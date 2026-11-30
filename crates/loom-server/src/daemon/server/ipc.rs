@@ -105,8 +105,11 @@ impl Server {
                 if !Self::validate_session_name(&target, client_id, responses) {
                     return;
                 }
+                // A run pane goes to its run (ends as PaneClosed) before the
+                // layout drops it.
+                let run_pane = self.detach_run_pane(&target, pane_id);
                 if let Some(mut session) = self.sessions.remove(&target) {
-                    if session.panes.contains_key(&pane_id) {
+                    if run_pane || session.panes.contains_key(&pane_id) {
                         Self::close_pane_and_sync_layout(
                             &mut session,
                             &mut self.clients,

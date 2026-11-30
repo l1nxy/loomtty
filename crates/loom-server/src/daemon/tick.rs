@@ -93,9 +93,16 @@ pub(crate) async fn run_tick_loop(
 
         pending_sends.clear();
         let mut should_shutdown = false;
+        let poll_runs;
 
         {
             let mut s = tick_state.lock().await;
+
+            // `loomtty run` panes first: their output goes to the run logs,
+            // and a finished one is removed before the sessions below are
+            // checked for being empty.
+            s.tick_runs();
+            poll_runs = s.runs.needs_polling();
 
             // Iterate all sessions
             session_names.clear();
@@ -181,7 +188,7 @@ pub(crate) async fn run_tick_loop(
                 session.autosave_if_due(Instant::now());
 
                 // Agent detection on slower timer (default 30s)
-                if s.session_config.restore_agents {
+                if s.session_config.restore_agents && !session.ephemeral {
                     let now = Instant::now();
                     if session.agent_detection_due(now, s.session_config.agent_save_interval_secs) {
                         let changed = session.detect_agents();
@@ -200,8 +207,11 @@ pub(crate) async fn run_tick_loop(
                     // logged (not just swallowed) so that class of failure
                     // is diagnosable instead of surfacing only as a client
                     // that mysteriously refuses to reattach.
-                    if let Err(e) =
-                        loom_session::restore::delete_session(session_name, &transport::state_dir())
+                    if !session.ephemeral
+                        && let Err(e) = loom_session::restore::delete_session(
+                            session_name,
+                            &transport::state_dir(),
+                        )
                     {
                         log::warn!(
                             "session '{}': failed to delete saved-session file: {e}",
@@ -223,10 +233,11 @@ pub(crate) async fn run_tick_loop(
                     // clients stay attached and land on a live session. If
                     // not, this was the last session on the server — keep the
                     // old "shut down the client" behavior.
-                    let has_fallback = s
-                        .sessions
-                        .keys()
-                        .any(|n| n.as_str() != session_name.as_str() && !n.starts_with("__"));
+                    let has_fallback = s.sessions.iter().any(|(n, sess)| {
+                        n.as_str() != session_name.as_str()
+                            && !n.starts_with("__")
+                            && !sess.ephemeral
+                    });
 
                     if has_fallback {
                         let mut responses = Vec::new();
@@ -582,8 +593,14 @@ pub(crate) async fn run_tick_loop(
                 s.remove_client(id);
             }
 
-            // Idle shutdown: start a deadline when all sessions/clients are gone.
-            if s.had_session && s.sessions.is_empty() && s.clients.is_empty() {
+            // Idle shutdown: start a deadline when all sessions/clients are
+            // gone. An active run counts as activity: it has no pane while
+            // it prepares its tree or compares it afterwards.
+            if s.had_session
+                && s.sessions.is_empty()
+                && s.clients.is_empty()
+                && !s.runs.has_active()
+            {
                 if s.idle_deadline.is_none() {
                     log::info!(
                         "all sessions ended and no clients, idle shutdown in {}s",
@@ -747,6 +764,13 @@ pub(crate) async fn run_tick_loop(
         // while the tick loop waits for a notification that was already consumed.
         if frame_pending || cursor_held_pending {
             retry_at = Some(next_frame);
+        }
+        // A run's child can exit without printing anything, which wakes
+        // nothing: poll while a run has a pane. Never later than a pending
+        // frame; no timer at all when no run is active.
+        if poll_runs {
+            let poll_at = Instant::now() + super::server::RUN_POLL_INTERVAL;
+            retry_at = Some(retry_at.map_or(poll_at, |t: Instant| t.min(poll_at)));
         }
         if had_pty_data {
             tokio::task::yield_now().await;

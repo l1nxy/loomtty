@@ -98,7 +98,7 @@ impl Server {
                     running: true,
                     pane_count: sess.panes.len(),
                     client_count,
-                    ephemeral: false,
+                    ephemeral: sess.ephemeral,
                 }
             })
             .collect();
@@ -172,10 +172,13 @@ impl Server {
 
     /// Find the most-recently-attached session other than `exclude`, if any.
     /// Used to pick a fallback when killing a session that has attached clients.
+    /// Ephemeral (run) sessions are never picked.
     fn most_recently_attached_session(&self, exclude: &str) -> Option<String> {
         self.sessions
             .iter()
-            .filter(|(name, _)| name.as_str() != exclude && !name.starts_with("__"))
+            .filter(|(name, sess)| {
+                name.as_str() != exclude && !name.starts_with("__") && !sess.ephemeral
+            })
             .max_by_key(|(_, sess)| sess.last_attached)
             .map(|(name, _)| name.clone())
     }
@@ -193,6 +196,9 @@ impl Server {
             .get(target)
             .map(|s| s.panes.keys().copied().collect())
             .unwrap_or_default();
+        // Run panes are handed to their runs first: the run ends as
+        // PaneClosed once its process tree is gone and its output is taken.
+        self.detach_run_panes_of_session(target);
         let existed = self.sessions.remove(target).is_some();
         let _ = loom_session::restore::delete_session(target, &transport::state_dir());
         if existed {

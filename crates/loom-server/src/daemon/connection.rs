@@ -28,9 +28,15 @@ pub(crate) async fn graceful_shutdown(state: &Arc<Mutex<Server>>) {
         return;
     }
     s.shut_down = true;
+    // Active runs end here: their logs are flushed and their records
+    // finished, so nothing is left for the next start to repair.
+    s.shutdown_runs();
     // Detect agents and save all sessions
     let restore_agents = s.session_config.restore_agents;
     for session in s.sessions.values_mut() {
+        if session.ephemeral {
+            continue;
+        }
         if restore_agents {
             session.detect_agents();
         }

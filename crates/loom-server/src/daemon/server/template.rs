@@ -176,14 +176,21 @@ impl Server {
             }
         };
 
-        // Remove existing session if present (kill all its panes)
+        // Remove existing session if present (kill all its panes). Run panes
+        // go to their runs first (they end as PaneClosed), and
+        // `run-command --wait` clients of the old panes are answered.
+        self.detach_run_panes_of_session(target);
         if let Some(old) = self.sessions.remove(target) {
             for client in self.clients.values() {
                 if client.session_name == target && client.id != client_id {
                     self.send_to_client(client.id, &ServerMessage::ServerShutdown);
                 }
             }
+            let old_panes: Vec<u64> = old.panes.keys().copied().collect();
             drop(old);
+            for pane_id in old_panes {
+                self.fulfill_wait_on_close(pane_id, responses);
+            }
         }
 
         // Create new session

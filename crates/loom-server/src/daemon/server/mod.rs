@@ -5,6 +5,8 @@ mod layout;
 mod peer;
 mod restore;
 mod run;
+mod run_log;
+mod run_tree;
 mod session_mgmt;
 mod template;
 
@@ -55,9 +57,15 @@ pub(crate) struct Server {
     /// Peer mailboxes (`loomtty peer`): `[peer] host`, mail root and the
     /// `recv --wait` table.
     pub(crate) peer: peer::PeerState,
+    /// `loomtty run`: active runs, the runs directory and `[run]` config.
+    pub(crate) runs: run::RunRegistry,
 }
 
 pub(crate) use peer::spawn_peer_wait_timer;
+pub(crate) use run::RUN_POLL_INTERVAL;
+
+/// Sent instead of a reply that does not fit in one control frame.
+const REPLY_TOO_LARGE: &str = "reply too large for one frame";
 
 const CONTROL_SESSION: &str = "__control__";
 
@@ -107,27 +115,49 @@ impl Server {
             pending_pane_waits: HashMap::new(),
             kcp_hub: None,
             peer: peer::PeerState::new(loom_protocol::transport::mail_dir()),
+            runs: run::RunRegistry::new(loom_protocol::transport::runs_dir()),
         }
     }
 
     /// Remove a client from the server, releasing every `peer recv --wait`
-    /// it holds. Every path that drops a client goes through here.
-    /// Returns whether the client was connected.
+    /// and `run --wait` it holds (the runs themselves go on). Every path
+    /// that drops a client goes through here. Returns whether the client
+    /// was connected.
     pub(crate) fn remove_client(&mut self, client_id: u64) -> bool {
         let removed = self.clients.remove(&client_id).is_some();
         self.release_peer_waits(client_id);
+        self.runs.release_waits(client_id);
         removed
     }
 
     // ── Communication helpers ────────────────────────────────────────
 
-    /// Send a framed control message to a specific client.
+    /// Send a framed control message to a specific client. A reply too
+    /// large for one frame is replaced by a short `Error`, so the client is
+    /// never left waiting for an answer that was dropped.
     pub(crate) fn send_to_client(&self, client_id: u64, msg: &ServerMessage) {
-        if let (Some(client), Some(frame)) = (
-            self.clients.get(&client_id),
-            loom_protocol::codec::frame_server_msg(msg),
-        ) && client.try_send_frame(bytes::Bytes::from(frame)).is_err()
-        {
+        let Some(client) = self.clients.get(&client_id) else {
+            return;
+        };
+        let frame = match loom_protocol::codec::frame_server_msg(msg) {
+            Some(frame) => frame,
+            // Never answer an unframeable Error with another Error.
+            None if matches!(msg, ServerMessage::Error { .. }) => {
+                log::warn!("dropped an error reply to client {client_id}: does not fit in a frame");
+                return;
+            }
+            None => {
+                log::warn!("reply to client {client_id} does not fit in a frame; sending an error");
+                let error = ServerMessage::Error {
+                    message: REPLY_TOO_LARGE.to_string(),
+                };
+                let Some(frame) = loom_protocol::codec::frame_server_msg(&error) else {
+                    return;
+                };
+                frame
+            }
+        };
+        if client.try_send_frame(bytes::Bytes::from(frame)).is_err() {
             log::warn!("failed to send to client {client_id}: channel full or closed");
         }
     }

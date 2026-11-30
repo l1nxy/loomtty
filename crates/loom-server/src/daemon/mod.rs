@@ -173,6 +173,12 @@ pub async fn prepare_daemon_with(
     server.idle_timeout = std::time::Duration::from_secs(config.server.idle_timeout_secs);
     server.session_config = config.session.clone();
     server.peer.host = config.peer.host.clone();
+    server
+        .runs
+        .configure(&config.run.session, config.run.keep_days);
+    // Runs a previous server left unfinished are marked ServerRestarted;
+    // expired logs and records go.
+    server.runs.startup_scan();
     let shutdown = Arc::new(Notify::new());
     let input_notify = Arc::new(Notify::new());
 
@@ -181,6 +187,8 @@ pub async fn prepare_daemon_with(
     server.pty_notify = Some(Arc::new(move || pty_wake.notify_one()));
 
     let state = Arc::new(Mutex::new(server));
+    // Run preparation and finishing threads report back through this.
+    state.lock().await.runs.handle = Arc::downgrade(&state);
 
     // Spawn tick loop
     let tick_state = state.clone();

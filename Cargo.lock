@@ -2939,6 +2939,7 @@ dependencies = [
  "percent-encoding",
  "rmp-serde",
  "rstest",
+ "serde_json",
  "subtle",
  "tempfile",
  "tokio",

@@ -121,7 +121,22 @@ fn helper_command(mode: &str, extra: &[&str], env: &[(&str, &str)]) -> RunComman
 }
 
 fn helper_pane(mode: &str, extra: &[&str], env: &[(&str, &str)], cols: u16, rows: u16) -> Pane {
-    Pane::new_run(1, cols, rows, &helper_command(mode, extra, env), None).expect("create run pane")
+    let command = helper_command(mode, extra, env);
+    // macOS `openpty` is not thread-safe (it goes through `ptsname`'s
+    // static buffer) and fails now and then when tests open PTYs in
+    // parallel. The server opens PTYs on one thread; tests retry.
+    let mut attempt = 0;
+    loop {
+        match Pane::new_run(1, cols, rows, &command, None) {
+            Ok(pane) => return pane,
+            Err(e) if attempt < 5 => {
+                attempt += 1;
+                eprintln!("create run pane failed ({e:#}), retrying");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("create run pane: {e:#}"),
+        }
+    }
 }
 
 /// Pane fed only with synthetic bytes through `process_chunks`; its child

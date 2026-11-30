@@ -505,7 +505,7 @@ impl Pane {
     // ── PTY write ────────────────────────────────────────────────────
 
     pub fn write_to_pty(&mut self, data: &[u8]) {
-        if self.exited {
+        if self.exited || self.run.as_ref().is_some_and(|run| !run.accepts_input()) {
             return;
         }
         if let Err(e) = self.pty.write(data) {

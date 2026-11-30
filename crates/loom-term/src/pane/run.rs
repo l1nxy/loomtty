@@ -86,6 +86,12 @@ impl RunPane {
     pub(super) fn harvesting(&self) -> bool {
         self.harvest.enabled
     }
+
+    /// Input goes to the child only while it runs; once it exited the
+    /// writer may already be closed (Windows drain).
+    pub(super) fn accepts_input(&self) -> bool {
+        self.phase == Phase::Running
+    }
 }
 
 /// Incremental reader of rows entering the primary history.

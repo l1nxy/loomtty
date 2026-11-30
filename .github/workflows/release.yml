@@ -13,6 +13,9 @@ env:
 jobs:
   build:
     strategy:
+      # One platform failing should not cancel the others: the logs of all
+      # of them are needed to fix a release run.
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest

@@ -1297,14 +1297,14 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "beta".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
         ];
         let (local_slot, _ev, _local_cmd_rx) =
@@ -1327,14 +1327,14 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "alpha".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
         ];
 
@@ -1359,21 +1359,21 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "beta".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "gamma".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             },
         ];
         let (local_slot, _ev, local_cmd_rx) =
@@ -1694,7 +1694,7 @@ mod tests {
                     running: true,
                     pane_count: 1,
                     client_count: 1,
-                    ephemeral: false,
+                    ephemeral: None,
                 }],
             }))
             .unwrap();
@@ -1830,7 +1830,7 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
-                ephemeral: false,
+                ephemeral: None,
             }],
         );
 
@@ -1842,7 +1842,7 @@ mod tests {
                     running: true,
                     pane_count: 2,
                     client_count: 1,
-                    ephemeral: false,
+                    ephemeral: None,
                 }],
             }))
             .unwrap();

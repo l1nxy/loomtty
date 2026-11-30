@@ -916,6 +916,7 @@ mod tests {
             flow: Default::default(),
             stall: Default::default(),
             flow_acked: None,
+            peer_version: loom_protocol::codec::MIN_RUN_VERSION,
         };
         client.damage.entry(1).or_default().mark_full();
         let mut server = Server::new("/bin/sh", 0.0, colors);
@@ -1010,6 +1011,7 @@ mod tests {
                 flow: Default::default(),
                 stall: Default::default(),
                 flow_acked: None,
+                peer_version: loom_protocol::codec::MIN_RUN_VERSION,
             },
             rx,
         )

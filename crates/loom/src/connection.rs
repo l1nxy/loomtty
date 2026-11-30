@@ -997,7 +997,7 @@ pub fn probe_remote_sessions_blocking(host: &str, remote_port: u16, ssh_port: u1
         // session (the one `loomtty run` uses) is attached only by name.
         RemoteProbeResult::Sessions(sessions) => sessions
             .into_iter()
-            .filter(|s| !s.ephemeral)
+            .filter(|s| !s.is_ephemeral())
             .map(|s| s.name)
             .collect(),
         RemoteProbeResult::NoServer | RemoteProbeResult::Error(_) => Vec::new(),

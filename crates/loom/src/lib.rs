@@ -175,13 +175,15 @@ pub fn run(cli: CliCommand) -> Result<()> {
             std::process::exit(peer::run(subcommand, json, &config));
         }
         CliCommand::Run(args) => {
-            let mut config = LoomConfig::load()?;
+            // `run` exits with the command's own status (or 124-126), so a
+            // configuration error is a loomtty-side failure (125), never
+            // an exit status the command could have returned.
+            let mut config = run::load_config_or_exit(run::EXIT_LOOMTTY);
             sanitize_remote_hosts(&mut config);
-            // `run` exits with the command's own status (or 124-126).
             std::process::exit(run::run(args, &config));
         }
         CliCommand::Runs { subcommand } => {
-            let mut config = LoomConfig::load()?;
+            let mut config = run::load_config_or_exit(1);
             sanitize_remote_hosts(&mut config);
             std::process::exit(run::runs(subcommand, &config));
         }
@@ -406,21 +408,38 @@ fn resolve_session_launch(cli: CliCommand) -> SessionLaunchChoice {
 fn choose_default_session() -> SessionLaunchChoice {
     let state_dir = loom_protocol::transport::state_dir();
     let saved = loom_session::restore::list_sessions(&state_dir).unwrap_or_default();
-    if let Some(name) = control::query_active_sessions()
-        .into_iter()
-        .find(|name| default_session_candidate(&state_dir, name))
-    {
+    pick_default_session(
+        &control::query_active_sessions(),
+        read_last_session(),
+        &saved,
+        |name| default_session_candidate(&state_dir, name),
+    )
+}
+
+/// The most recent running session (`active`, without ephemeral ones),
+/// else the remembered last session if it is saved, else a new name.
+///
+/// A remembered session that only runs is not taken: a running ordinary
+/// session is in `active` already, and what is left is an ephemeral one
+/// (such as `loomtty run`'s, once attached by name), which is never
+/// picked automatically.
+fn pick_default_session(
+    active: &[String],
+    remembered: Option<String>,
+    saved: &[String],
+    candidate: impl Fn(&str) -> bool,
+) -> SessionLaunchChoice {
+    if let Some(name) = active.iter().find(|name| candidate(name)) {
         log::info!("attaching to most recent session: {name}");
         return SessionLaunchChoice {
-            session_name: name,
+            session_name: name.clone(),
             remembers_last_session: true,
         };
     }
 
-    if let Some(name) = read_last_session().filter(|name| {
-        default_session_candidate(&state_dir, name)
-            && (saved.iter().any(|saved_name| saved_name == name) || session_is_running(name))
-    }) {
+    if let Some(name) = remembered
+        .filter(|name| candidate(name) && saved.iter().any(|saved_name| saved_name == name))
+    {
         log::info!("attaching to last local session: {name}");
         return SessionLaunchChoice {
             session_name: name,
@@ -428,7 +447,7 @@ fn choose_default_session() -> SessionLaunchChoice {
         };
     }
 
-    let session_name = loom_session::names::unique_name(&saved);
+    let session_name = loom_session::names::unique_name(saved);
     log::info!("creating new session: {session_name}");
     SessionLaunchChoice {
         session_name,
@@ -463,6 +482,13 @@ fn choose_existing_session(session_name: String) -> SessionLaunchChoice {
     let has_saved = saved.iter().any(|name| name == &session_name);
     let has_running = !has_saved && session_is_running(&session_name);
     if !has_saved && !has_running {
+        if is_run_session(&session_name) {
+            eprintln!(
+                "no run is active: session '{session_name}' appears while `loomtty run` commands run.
+Use `loomtty runs ls` to list runs."
+            );
+            std::process::exit(1);
+        }
         eprintln!(
             "session '{}' does not exist.\nUse `loomtty ls` to list sessions, or `loomtty {}` to create it.",
             session_name, session_name
@@ -482,6 +508,14 @@ fn validated_session_name(session_name: String) -> String {
         std::process::exit(2);
     }
     session_name
+}
+
+/// Whether `name` is the session `loomtty run` opens its panes in.
+fn is_run_session(name: &str) -> bool {
+    let run_session = LoomConfig::load()
+        .map(|config| config.run.session)
+        .unwrap_or_else(|_| loom_session::run::DEFAULT_RUN_SESSION.to_string());
+    name == run_session
 }
 
 fn session_is_running(session_name: &str) -> bool {
@@ -579,30 +613,24 @@ mod tests {
         remembered: Option<&str>,
         saved_sessions: Vec<&str>,
     ) -> SessionLaunchChoice {
-        let saved = saved_sessions
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if let Some(name) = active_sessions.into_iter().next() {
-            return SessionLaunchChoice {
-                session_name: name.to_owned(),
-                remembers_last_session: true,
-            };
-        }
+        let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        pick_default_session(
+            &owned(active_sessions),
+            remembered.map(str::to_owned),
+            &owned(saved_sessions),
+            |_| true,
+        )
+    }
 
-        if let Some(name) =
-            remembered.filter(|name| saved.iter().any(|saved_name| saved_name == name))
-        {
-            return SessionLaunchChoice {
-                session_name: name.to_owned(),
-                remembers_last_session: true,
-            };
-        }
-
-        SessionLaunchChoice {
-            session_name: loom_session::names::unique_name(&saved),
-            remembers_last_session: true,
-        }
+    #[test]
+    fn default_launch_never_falls_back_to_a_remembered_run_session() {
+        // `loomtty attach jobs` remembered the run session; it is running
+        // but not saved and not in the (ephemeral-free) active list.
+        let launch = choose_default_session_for_test(Vec::new(), Some("jobs"), vec!["main"]);
+        assert_ne!(launch.session_name, "jobs");
+        assert_ne!(launch.session_name, "main");
+        let launch = choose_default_session_for_test(Vec::new(), Some("main"), vec!["main"]);
+        assert_eq!(launch.session_name, "main");
     }
 
     #[test]

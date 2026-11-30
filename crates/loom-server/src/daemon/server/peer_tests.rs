@@ -36,6 +36,7 @@ fn client_state(id: u64, tx: mpsc::Sender<Bytes>) -> ClientState {
         flow: Default::default(),
         stall: Default::default(),
         flow_acked: None,
+        peer_version: loom_protocol::codec::MIN_RUN_VERSION,
     }
 }
 

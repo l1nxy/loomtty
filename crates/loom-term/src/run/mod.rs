@@ -15,8 +15,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod child_tree;
 #[cfg(test)]
 mod tests;
+
+pub use child_tree::{CHILD_TREE_GRACE, ChildTree};
 
 /// A validated run command, ready for [`Pane::new_run`](crate::pane::Pane::new_run).
 #[derive(Debug, Clone, PartialEq, Eq)]

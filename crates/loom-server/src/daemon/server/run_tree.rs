@@ -2,8 +2,8 @@
 //! checkout before the command and the change report after it.
 //!
 //! Every git call here runs on a run's own thread, never under the server
-//! lock, and can be cancelled: the waiting loop kills the git child when
-//! the run's cancel flag is raised.
+//! lock, and can be cancelled: the waiting loop ends git and the processes
+//! it started when the run's cancel flag is raised.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -12,10 +12,12 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use loom_protocol::message::RunTree;
 use loom_session::run::{RUN_CHANGED_FILES_MAX, RUN_CHANGED_FILES_MAX_BYTES, validate_run_id};
+use loom_term::run::ChildTree;
 
 use super::run_log::{create_dir_private, open_private};
 
@@ -135,28 +137,55 @@ enum GitError {
     Io(io::Error),
 }
 
-/// Run `git <args>` to completion. Polls for exit; kills the child when
-/// `cancel` is raised or `timeout` passes.
-fn git(
-    args: &[&OsStr],
-    cancel: &AtomicBool,
-    timeout: Option<Duration>,
-) -> Result<GitOutput, GitError> {
+/// How long the output pipes are still read after git exited. A process
+/// git left behind (a hook's background job) can hold them open for good.
+const PIPE_DRAIN: Duration = Duration::from_secs(2);
+
+/// Variables that point git at a repository, index or object store and
+/// would override `-C <dir>`: a server started from inside a git hook
+/// carries them.
+const GIT_REPO_ENV: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+];
+
+fn git_command(args: &[&OsStr]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
+    for name in GIT_REPO_ENV {
+        cmd.env_remove(name);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().map_err(GitError::Io)?;
-    let stdout = child.stdout.take().map(read_in_thread);
-    let stderr = child.stderr.take().map(read_in_thread);
+    cmd
+}
+
+/// Run `git <args>` to completion. Polls for exit; when `cancel` is raised
+/// or `timeout` passes, ends git together with every process it started
+/// (`git worktree add` checks out in a child, hooks are children too) and
+/// waits until they are gone.
+fn git(
+    args: &[&OsStr],
+    cancel: &AtomicBool,
+    timeout: Option<Duration>,
+) -> Result<GitOutput, GitError> {
+    let mut child = ChildTree::spawn(&mut git_command(args)).map_err(GitError::Io)?;
+    let stdout = child.child_mut().stdout.take().map(PipeReader::spawn);
+    let stderr = child.child_mut().stderr.take().map(PipeReader::spawn);
     let deadline = timeout.map(|t| Instant::now() + t);
     let outcome = loop {
         match child.try_wait() {
@@ -172,30 +201,67 @@ fn git(
             None
         };
         if let Some(reason) = stop {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_tree();
             break Err(reason);
         }
         std::thread::sleep(GIT_POLL);
     };
-    // A killed git may leave a child (a hook) holding its pipes open: the
-    // readers are then left to finish on their own instead of joined.
     let status = outcome?;
-    let stdout = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    // The pipes close as git exits unless something it left behind still
+    // holds them: wait a little, then go on with what was read.
+    let drain_until = Instant::now() + PIPE_DRAIN;
+    while ![&stdout, &stderr]
+        .iter()
+        .all(|r| r.as_ref().is_none_or(PipeReader::done))
+        && Instant::now() < drain_until
+        && !cancel.load(Ordering::Acquire)
+    {
+        std::thread::sleep(GIT_POLL);
+    }
     Ok(GitOutput {
         status,
-        stdout,
-        stderr,
+        stdout: stdout.map(|r| r.take()).unwrap_or_default(),
+        stderr: stderr.map(|r| r.take()).unwrap_or_default(),
     })
 }
 
-fn read_in_thread<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = pipe.read_to_end(&mut out);
-        out
-    })
+/// Reads a pipe to its end on a thread of its own; what was read so far
+/// can be taken at any time.
+struct PipeReader {
+    data: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (data_in, done_in) = (data.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => data_in
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            done_in.store(true, Ordering::Release);
+        });
+        PipeReader { data, done }
+    }
+
+    fn done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn take(self) -> Vec<u8> {
+        std::mem::take(&mut *self.data.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 fn show_args(args: &[&OsStr]) -> String {
@@ -303,9 +369,10 @@ fn common_dir(path: &Path, cancel: &AtomicBool) -> Result<PathBuf, PrepareError>
 /// 1. `git -C <repo> worktree prune` (a build directory deleted by hand
 ///    is forgotten);
 /// 2. no directory: `git -C <repo> worktree add --detach -- <dir> <commit>`;
-/// 3. a directory whose `.git` is a regular file (a worktree) and whose
-///    git common directory is the repository's: `checkout --detach
-///    --force <commit>`;
+///    and mark it as a build directory (see [`BUILD_DIR_MARKER`]);
+/// 3. a directory whose `.git` is a regular file (a worktree), whose git
+///    common directory is the repository's and that carries the marker:
+///    `checkout --detach --force <commit>`;
 /// 4. anything else fails without touching the directory.
 ///
 /// Returns the snapshot, or `None` (with a warning in the log) when
@@ -333,7 +400,7 @@ pub(super) fn prepare(
     )?;
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            step(
+            let added = step(
                 &[
                     dash_c,
                     repo.as_os_str(),
@@ -347,7 +414,16 @@ pub(super) fn prepare(
                 "git worktree add",
                 cancel,
                 log,
-            )?;
+            );
+            // The directory did not exist and the lock is held: a worktree
+            // there now is this run's, even when the add was cut short.
+            let marked = if dir.join(".git").is_file() {
+                mark_build_dir(dir)
+            } else {
+                Ok(())
+            };
+            added?;
+            marked?;
         }
         Err(e) => {
             return Err(PrepareError::Failed(format!(
@@ -395,9 +471,45 @@ pub(super) fn prepare(
     }
 }
 
-/// Refuse anything but a worktree of `repo`: `.git` must be a regular
-/// file (a repository's own `.git` is a directory), and the git common
-/// directories must match.
+/// Name of the file in a build directory's git directory that says
+/// loomtty created it.
+const BUILD_DIR_MARKER: &str = "loomtty-run";
+
+/// The git directory of the worktree at `dir`, from its `.git` file
+/// (`gitdir: <path>`, absolute or relative to `dir`).
+fn worktree_git_dir(dir: &Path) -> io::Result<PathBuf> {
+    let text = fs::read_to_string(dir.join(".git"))?;
+    let path = text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| io::Error::other("no gitdir line in .git"))?;
+    Ok(dir.join(path))
+}
+
+/// Mark a worktree this run created as a loomtty build directory.
+fn mark_build_dir(dir: &Path) -> Result<(), PrepareError> {
+    worktree_git_dir(dir)
+        .and_then(|git_dir| {
+            fs::write(
+                git_dir.join(BUILD_DIR_MARKER),
+                "created by loomtty run --tree\n",
+            )
+        })
+        .map_err(|e| {
+            PrepareError::Failed(format!(
+                "cannot mark build directory {}: {e}",
+                dir.display()
+            ))
+        })
+}
+
+/// Refuse anything but a build directory loomtty created from `repo`:
+/// `.git` must be a regular file (a repository's own `.git` is a
+/// directory), the git common directories must match, and the worktree
+/// must carry loomtty's marker (a worktree the user made by hand does not).
 fn check_worktree_of(dir: &Path, repo: &Path, cancel: &AtomicBool) -> Result<(), PrepareError> {
     let dot_git = dir.join(".git");
     match fs::symlink_metadata(&dot_git) {
@@ -423,6 +535,15 @@ fn check_worktree_of(dir: &Path, repo: &Path, cancel: &AtomicBool) -> Result<(),
             "build directory {} is a worktree of another repository ({}), not of {}; left untouched",
             dir.display(),
             ours.display(),
+            repo.display()
+        )));
+    }
+    let marked =
+        worktree_git_dir(dir).is_ok_and(|git_dir| git_dir.join(BUILD_DIR_MARKER).is_file());
+    if !marked {
+        return Err(PrepareError::Failed(format!(
+            "build directory {} is a worktree of {} that loomtty did not create; left untouched (remove it or pick another tree name)",
+            dir.display(),
             repo.display()
         )));
     }
@@ -668,6 +789,26 @@ mod tests {
             "bbbbbbbbbbbb"
         );
         drop(again);
+    }
+
+    #[test]
+    fn git_ignores_repository_variables_of_the_server() {
+        let args = os_args(&["status"]);
+        let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        let cmd = git_command(&refs);
+        let removed: Vec<&OsStr> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name)
+            .collect();
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            assert!(removed.contains(&OsStr::new(name)), "{name} is passed on");
+        }
     }
 
     #[test]

@@ -1184,6 +1184,18 @@ fn validate_run_repos(repos: &BTreeMap<String, RunRepoConfig>, _context: &()) ->
     Ok(())
 }
 
+/// An absolute path on a host of either kind: `/...`, `X:/...`, `X:\...`
+/// or a UNC path `\\...`.
+fn is_absolute_host_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
+}
+
 /// Rules for one `[remote.hosts.repos.<name>]` entry. The paths travel
 /// over ssh into `git` command lines, so they must not look like options
 /// or carry characters that break quoting.
@@ -1203,6 +1215,14 @@ fn validate_run_repo(name: &str, repo: &RunRepoConfig) -> Result<(), String> {
         if value.contains(['\n', '\r', '\0', '\'']) {
             return Err(format!(
                 "repos.{name}.{field} cannot contain a newline, NUL or single quote"
+            ));
+        }
+        // The server refuses anything else, but only after the push; git
+        // would resolve a relative or `~` path against the remote home.
+        if !is_absolute_host_path(value) {
+            return Err(format!(
+                "repos.{name}.{field} must be an absolute path on the host \
+                 (such as /srv/proj or D:/proj), got {value:?}"
             ));
         }
     }

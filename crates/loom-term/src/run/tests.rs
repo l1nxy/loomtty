@@ -261,8 +261,13 @@ fn windows_skips_empty_pathext_entries_and_adds_missing_dots() {
         resolve_program_windows("tool", tmp.path(), Some(&path), Some(&pathext)),
         Ok(exe)
     );
-    // Without PATHEXT the default list applies.
-    assert!(resolve_program_windows("tool", tmp.path(), Some(&path), None).is_ok());
+    // Without PATHEXT the default list applies. Its entries are upper case,
+    // so the file uses that case: Linux filesystems are case-sensitive.
+    let other = tmp.file("bin/other.EXE");
+    assert_eq!(
+        resolve_program_windows("other", tmp.path(), Some(&path), None),
+        Ok(other)
+    );
 }
 
 #[test]

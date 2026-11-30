@@ -697,7 +697,7 @@ mod tests {
             running: true,
             pane_count: 1,
             client_count: 1,
-            ephemeral: false,
+            ephemeral: None,
         }
     }
 

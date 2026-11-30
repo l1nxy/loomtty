@@ -94,6 +94,10 @@ pub(crate) struct ClientState {
     /// Cumulative bytes the client reported receiving (`FlowAck`). `None`
     /// until the first FlowAck: such clients are not window-limited.
     pub(crate) flow_acked: Option<u64>,
+    /// The client's packed package version from its hello (see
+    /// `loom_protocol::codec::pack_version`): replies keep to what it
+    /// decodes.
+    pub(crate) peer_version: u32,
 }
 
 #[derive(Default)]
@@ -196,6 +200,7 @@ mod tests {
                 flow: FlowCounters::default(),
                 stall: StallTracker::default(),
                 flow_acked: None,
+                peer_version: loom_protocol::codec::MIN_RUN_VERSION,
             },
             rx,
         )

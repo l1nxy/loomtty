@@ -683,7 +683,7 @@ pub fn query_active_sessions() -> Vec<String> {
         {
             return sessions
                 .into_iter()
-                .filter(|s| s.running && !s.ephemeral)
+                .filter(|s| s.running && !s.is_ephemeral())
                 .map(|s| s.name)
                 .collect();
         }

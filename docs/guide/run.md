@@ -24,7 +24,7 @@ loomtty run --on build,mac --tree -- cargo test -p mycrate
 - **A real pane.** The command runs in a pane of the server's `jobs` session
   (an internal session that is never saved and that plain `loomtty` never
   attaches to by itself). You can watch it, or take over, with
-  `loomtty attach jobs` on that machine.
+  `loomtty attach jobs` on that machine while a run is active.
 - **The output comes back at the end.** While the command runs you see one
   line, `[build] started k3f9a2b8c1d0`. When every host is done, loomtty
   prints one block per host: a header with the result, the last 200 lines of
@@ -75,7 +75,11 @@ Good to know:
 
 - Build directories are disposable. The next `--tree` run with the same tree
   name overwrites changes to tracked files there, so never edit inside them;
-  edit here and run again.
+  edit here and run again. loomtty only reuses build directories it created
+  itself: a worktree of yours that happens to sit at that path is refused,
+  untouched.
+- `repo` and `builds` are absolute paths on the host (`/srv/proj`,
+  `D:/proj`); `~` and relative paths are refused.
 - Files the command changed in the build directory are listed after its
   output; they are not copied back.
 - Submodules and Git LFS files are not sent.
@@ -83,6 +87,38 @@ Good to know:
 - A build cache shared between tree names (for example one
   `CARGO_TARGET_DIR` in the host's `env`) is fine for Cargo, which locks it,
   but not for tools that do not.
+
+## Limits
+
+- **The command's environment comes from the server.** The command inherits
+  the environment of the `loomtty-server` on that machine, plus the host's
+  `env` and `--env`. On Windows its `PATH` is the one in the registry (what a
+  new terminal gets), not the server's own. On macOS a server started from an
+  ssh shell does not read the login environment, so `PATH` is whatever that
+  shell had; if a tool is not found, check how the server was started.
+- **Stopping on macOS and Linux.** `--timeout` and `runs stop` end the
+  command's process group. A process that leaves the group (`setsid`, some
+  daemons) keeps running. On Windows the whole process tree is ended.
+- **The log is the rendered terminal text**, not the raw byte stream:
+  - `clear` (or anything that erases the screen) drops the lines still on the
+    screen at that moment; lines that had already scrolled off are kept.
+  - Progress bars that redraw a line with `\r` leave only their final text.
+  - The output of a full-screen program (alternate screen) is not logged.
+  - Lines wider than the pane are joined back only as far as the terminal
+    recorded the wrap.
+  - Someone attached to `jobs` with a different window size can make the
+    pane resize; around a resize a line can be logged twice or go missing.
+  - If the server crashes (rather than shuts down), up to one screen of the
+    latest output is lost.
+  - `runs log` on a run that is still going can miss the lines that scrolled
+    off the screen a moment ago; the next call shows them.
+- **Scripts from Windows.** A new, untracked script created on Windows arrives
+  without its execute bit on macOS or Linux (Windows has none to send): run it
+  as `sh script.sh`, or commit it with `git update-index --chmod=+x`.
+- **Size.** `--tail N` returns at most 512 KiB; use `runs log ID --all` for
+  the whole log.
+- **Clients older than 0.4.0** connected to a 0.4.0 server do not see the
+  `jobs` session in their session lists.
 
 ## Requirements
 

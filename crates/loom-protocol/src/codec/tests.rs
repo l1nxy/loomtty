@@ -1002,8 +1002,9 @@ fn min_run_version_is_0_4_0_and_this_build_meets_it() {
     );
 }
 
-/// `SessionInfo` as encoded before the `ephemeral` field was appended.
-#[derive(serde::Serialize)]
+/// `SessionInfo` as encoded (and decoded) before the `ephemeral` field was
+/// appended, as by a 0.3 peer.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SessionInfoV0 {
     name: String,
     running: bool,
@@ -1025,7 +1026,8 @@ fn session_info_without_ephemeral_still_decodes() {
     assert!(back.running);
     assert_eq!(back.pane_count, 3);
     assert_eq!(back.client_count, 2);
-    assert!(!back.ephemeral);
+    assert_eq!(back.ephemeral, None);
+    assert!(!back.is_ephemeral());
 
     // A whole old `SessionList` reply decodes too.
     #[derive(serde::Serialize)]
@@ -1039,18 +1041,50 @@ fn session_info_without_ephemeral_still_decodes() {
     match rmp_serde::from_slice::<ServerMessage>(&bytes).unwrap() {
         ServerMessage::SessionList { sessions } => {
             assert_eq!(sessions.len(), 1);
-            assert!(!sessions[0].ephemeral);
+            assert!(!sessions[0].is_ephemeral());
         }
         other => panic!("expected SessionList, got {other:?}"),
     }
 
     // And the new field survives a round trip.
     let new = SessionInfo {
-        ephemeral: true,
+        ephemeral: Some(true),
         ..sample_session_info()
     };
     let back: SessionInfo = rmp_serde::from_slice(&rmp_serde::to_vec(&new).unwrap()).unwrap();
-    assert!(back.ephemeral);
+    assert!(back.is_ephemeral());
+}
+
+#[test]
+fn an_old_client_decodes_a_session_list_without_the_ephemeral_flag() {
+    #[derive(serde::Deserialize)]
+    enum OldServerMessage {
+        SessionList { sessions: Vec<SessionInfoV0> },
+    }
+    // What the server sends a client older than MIN_RUN_VERSION.
+    let legacy = ServerMessage::SessionList {
+        sessions: vec![SessionInfo {
+            ephemeral: None,
+            ..sample_session_info()
+        }],
+    };
+    let bytes = rmp_serde::to_vec(&legacy).unwrap();
+    match rmp_serde::from_slice::<OldServerMessage>(&bytes).unwrap() {
+        OldServerMessage::SessionList { sessions } => {
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].name, "main");
+            assert_eq!(sessions[0].client_count, 2);
+        }
+    }
+    // With the flag set the old reader fails: that is why it is not sent.
+    let current = ServerMessage::SessionList {
+        sessions: vec![SessionInfo {
+            ephemeral: Some(false),
+            ..sample_session_info()
+        }],
+    };
+    let bytes = rmp_serde::to_vec(&current).unwrap();
+    assert!(rmp_serde::from_slice::<OldServerMessage>(&bytes).is_err());
 }
 
 fn sample_run_info() -> RunInfo {
@@ -1207,7 +1241,7 @@ fn sample_session_info() -> SessionInfo {
         running: true,
         pane_count: 3,
         client_count: 2,
-        ephemeral: false,
+        ephemeral: Some(false),
     }
 }
 

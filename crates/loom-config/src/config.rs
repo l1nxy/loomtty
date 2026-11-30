@@ -724,6 +724,12 @@ mod tests {
                 .is_ok(),
             "spaces and backslashes are fine"
         );
+        assert!(
+            with_repo(r"\\server\share\proj", "c:/b", &[])
+                .validate()
+                .is_ok(),
+            "UNC paths and lower-case drives are absolute"
+        );
         for (repo, builds) in [
             ("", "/b"),
             ("/src", ""),
@@ -734,6 +740,11 @@ mod tests {
             ("/src\0", "/b"),
             ("/it's", "/b"),
             ("/src", "/b'; rm -rf ~; '"),
+            ("~/src/proj", "/b"),
+            ("src/proj", "/b"),
+            ("/src", "builds"),
+            ("C:", "/b"),
+            ("C:proj", "/b"),
         ] {
             assert!(
                 with_repo(repo, builds, &[]).validate().is_err(),

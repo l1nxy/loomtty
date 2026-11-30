@@ -58,9 +58,11 @@ fn unexpected(reply: &ServerMessage) -> String {
     format!("unexpected {name} reply from the server")
 }
 
-/// Start `spec` and follow it. `start_deadline` bounds the handshake and
-/// the wait for the first reply; once the run started there is no limit.
-/// `on_started` is called with the run id as soon as `RunStarted` arrives.
+/// Start `spec` and follow it. `start_deadline` bounds the handshake,
+/// the wait for the first reply and each log read after the end; while
+/// the run goes on there is no limit.
+/// `on_started` is called with the run id as soon as `RunStarted` arrives,
+/// `on_finished` once the run has ended and its output is being read.
 pub(crate) async fn drive(
     conv: &mut Conversation,
     spec: RunSpec,
@@ -68,6 +70,7 @@ pub(crate) async fn drive(
     mode: OutputMode,
     start_deadline: Option<Duration>,
     mut on_started: impl FnMut(&str),
+    on_finished: impl FnOnce(&str),
 ) -> Driven {
     let start = ClientMessage::RunStart { spec, wait };
     let first = within(start_deadline, async {
@@ -145,7 +148,8 @@ pub(crate) async fn drive(
     if skip {
         return Driven::done(HostOutcome::Finished(Box::new(finished)));
     }
-    match read_log(conv, &finished.info.id, mode).await {
+    on_finished(&finished.info.id);
+    match read_log(conv, &finished.info.id, mode, start_deadline).await {
         Ok(Ok(output)) => finished.output = Some(output),
         Ok(Err(message)) => finished.output_error = Some(message),
         Err(e) => {
@@ -159,14 +163,16 @@ pub(crate) async fn drive(
 }
 
 /// Read a run's log over `conv`: the tail in one round trip, or the
-/// whole log in chunks. The inner error is the server's answer (an
-/// `Error` reply); the outer one is the connection.
+/// whole log in chunks, each round trip bounded by `reply_limit`. The
+/// inner error is the server's answer (an `Error` reply); the outer one is
+/// the connection.
 pub(crate) async fn read_log(
     conv: &mut Conversation,
     id: &str,
     mode: OutputMode,
+    reply_limit: Option<Duration>,
 ) -> Result<Result<Output, String>, ExchangeError> {
-    read_log_with(conv, id, mode, |_| Ok(())).await
+    read_log_with(conv, id, mode, reply_limit, |_| Ok(())).await
 }
 
 /// [`read_log`], handing each chunk's text to `sink` as it arrives
@@ -175,6 +181,7 @@ pub(crate) async fn read_log_with(
     conv: &mut Conversation,
     id: &str,
     mode: OutputMode,
+    reply_limit: Option<Duration>,
     mut sink: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<Result<Output, String>, ExchangeError> {
     let mut range = match mode {
@@ -190,12 +197,16 @@ pub(crate) async fn read_log_with(
     let mut text = String::new();
     let mut from_start = None;
     loop {
-        conv.send(&ClientMessage::RunLogRead {
+        let request = ClientMessage::RunLogRead {
             id: id.to_string(),
             range,
+        };
+        let reply = within(reply_limit, async {
+            conv.send(&request).await?;
+            conv.recv().await
         })
         .await?;
-        match conv.recv().await? {
+        match reply {
             ServerMessage::RunLogChunk {
                 offset,
                 next_offset,
@@ -335,6 +346,7 @@ pub(crate) mod tests {
                 mode,
                 Some(Duration::from_secs(5)),
                 |id| started.push(id.to_string()),
+                |_| {},
             )
             .await
         })
@@ -524,6 +536,24 @@ pub(crate) mod tests {
                 message: "connection closed".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_ends_a_log_read_at_the_reply_limit() {
+        let (result, seen) = with_fake_server(current_version(), vec![Step::Read], async |conv| {
+            conv.handshake().await.unwrap();
+            let read = read_log(
+                conv,
+                ID,
+                OutputMode::Tail(10),
+                Some(Duration::from_millis(200)),
+            );
+            tokio::time::timeout(Duration::from_secs(10), read).await
+        })
+        .await;
+        let result = result.expect("bounded by the reply limit");
+        assert!(matches!(result, Err(ExchangeError::TimedOut(_))));
+        assert_eq!(seen.len(), 1);
     }
 
     #[tokio::test]

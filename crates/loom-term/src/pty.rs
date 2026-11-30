@@ -652,8 +652,11 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // Kill child process to avoid orphans.
-        if let Ok(mut child) = self.child.lock() {
+        // Kill child process to avoid orphans. A reaped child is gone and
+        // its pid may already belong to another process: leave it alone.
+        if !self.reaped.load(Ordering::Acquire)
+            && let Ok(mut child) = self.child.lock()
+        {
             let _ = child.kill();
         }
 
@@ -771,9 +774,9 @@ pub(crate) fn apply_terminal_env(cmd: &mut CommandBuilder) {
 }
 
 #[cfg(unix)]
-mod unix_tree {
+pub(crate) mod unix_tree {
     /// Whether the group leader `pid` has exited, without reaping it.
-    pub(super) fn leader_exited(pid: libc::pid_t) -> bool {
+    pub(crate) fn leader_exited(pid: libc::pid_t) -> bool {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let ret = unsafe {
             libc::waitid(
@@ -790,13 +793,13 @@ mod unix_tree {
     /// reach. macOS reports EPERM for a group whose only member is the
     /// unreaped leader, Linux still counts that zombie (so this stays false
     /// there until the leader is reaped).
-    pub(super) fn group_empty(pgid: libc::pid_t) -> bool {
+    pub(crate) fn group_empty(pgid: libc::pid_t) -> bool {
         unsafe { libc::kill(-pgid, 0) != 0 }
     }
 }
 
 #[cfg(windows)]
-mod win_job {
+pub(crate) mod win_job {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -807,7 +810,7 @@ mod win_job {
     /// starts. Created without `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so
     /// dropping it leaves processes that are still running alone.
     #[derive(Debug)]
-    pub(super) struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
 
     // SAFETY: a Job handle is a kernel handle usable from any thread.
     unsafe impl Send for Job {}
@@ -822,6 +825,12 @@ mod win_job {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_raw_handle()?;
+            Job::for_process(process as HANDLE)
+        }
+
+        /// Put `process` into a new Job. `None` (logged) when the Job
+        /// cannot be created or the process already exited.
+        pub(crate) fn for_process(process: HANDLE) -> Option<Job> {
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
                 log::warn!(
@@ -831,7 +840,7 @@ mod win_job {
                 return None;
             }
             let job = Job(handle);
-            if unsafe { AssignProcessToJobObject(job.0, process as HANDLE) } == 0 {
+            if unsafe { AssignProcessToJobObject(job.0, process) } == 0 {
                 log::debug!(
                     "AssignProcessToJobObject failed (child already exited?): {}",
                     std::io::Error::last_os_error()
@@ -841,7 +850,7 @@ mod win_job {
             Some(job)
         }
 
-        pub(super) fn terminate(&self) {
+        pub(crate) fn terminate(&self) {
             if unsafe { TerminateJobObject(self.0, 1) } == 0 {
                 log::warn!(
                     "TerminateJobObject failed: {}",
@@ -851,7 +860,7 @@ mod win_job {
         }
 
         /// Number of processes still running in the Job.
-        pub(super) fn active_processes(&self) -> Option<u32> {
+        pub(crate) fn active_processes(&self) -> Option<u32> {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             let ok = unsafe {
                 QueryInformationJobObject(

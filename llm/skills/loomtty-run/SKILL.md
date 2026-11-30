@@ -55,6 +55,21 @@ loomtty runs stop [HOST:]ID
 - Environment: `--env K=V` (repeatable). Working directory: `--cwd DIR`.
 - Long commands: add `--timeout SECS` so a hang ends as exit 124 instead of
   blocking you forever.
+- The command gets the server's environment (on Windows the registry `PATH`;
+  on macOS a server started over ssh has no login `PATH`). If a tool is "not
+  found" there but works in your ssh shell, pass its full path or
+  `--env PATH=...`, or use a login shell: `-- bash -lc 'cargo test'`.
+
+## Limits
+
+- The output is the pane's rendered text: `clear` drops what was on screen,
+  `\r` progress bars keep only their last state, full-screen programs are not
+  logged. Avoid `clear` in scripts whose output you need.
+- On macOS and Linux, `--timeout` / `runs stop` end the process group; a child
+  that calls `setsid` survives. On Windows the whole tree is ended.
+- A new script created on Windows arrives without its execute bit on
+  macOS / Linux: run it as `sh script.sh`.
+- `--tail N` returns at most 512 KiB.
 
 ## Reading the result
 
@@ -121,6 +136,8 @@ For a run you expect to outlast your own tool's timeout, start it with
   merge conflicts, untracked files over 50 MiB (pass `--allow-large`, or
   ignore them).
 - Not supported on `local`. Submodules and Git LFS are not sent.
+- A build directory loomtty did not create (for example a worktree your user
+  made at that path) is refused and left alone: pick another `--name`.
 - A host without a `[remote.hosts.repos.<name>]` entry is an error that
   prints the config to add; ask your user to add it rather than editing their
   config yourself.

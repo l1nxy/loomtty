@@ -18,7 +18,8 @@ use loom_config::config::LoomConfig;
 use loom_config::schema::{RemoteHostConfig, RunRepoConfig};
 use loom_protocol::message::{ClientMessage, RunSpec, RunTree, ServerMessage};
 use loom_session::run::{RUN_DEFAULT_TAIL_LINES, validate_run_id, validate_tree_cwd};
-use render::{EXIT_ERROR, EXIT_LOOMTTY, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome};
+pub(crate) use render::EXIT_LOOMTTY;
+use render::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -320,6 +321,8 @@ enum Slot {
     Pending,
     /// Started and not yet reported.
     Started(String),
+    /// Ended; its output is being read.
+    Reading(String),
     /// Finished, or its recovery commands are already printed.
     Done,
 }
@@ -336,6 +339,23 @@ fn print_recovery(label: &str, address: &str, why: &str) {
         "[{label}] {why}; the run goes on. To read or stop it:\n{}",
         recovery_lines(address)
     );
+}
+
+/// What Ctrl+C prints for a host in `slot`, if anything.
+fn interrupt_message(label: &str, slot: &Slot, address: impl Fn(&str) -> String) -> Option<String> {
+    match slot {
+        Slot::Started(id) => Some(format!(
+            "[{label}] interrupted; the run goes on. To read or stop it:\n{}",
+            recovery_lines(&address(id))
+        )),
+        // The run has ended: there is nothing to stop.
+        Slot::Reading(id) => Some(format!(
+            "[{label}] interrupted while reading the output of the finished run. \
+             To read it:\n  loomtty runs log {}",
+            address(id)
+        )),
+        Slot::Pending | Slot::Done => None,
+    }
 }
 
 /// One host from start to result.
@@ -365,6 +385,7 @@ async fn run_host(
         Err(message) => return HostOutcome::Failed { id: None, message },
     };
     let started_slots = slots.clone();
+    let finished_slots = slots.clone();
     let started_label = label.clone();
     let driven = conv::drive(
         &mut conv,
@@ -376,6 +397,11 @@ async fn run_host(
             eprintln!("[{started_label}] started {id}");
             if let Ok(mut s) = started_slots.lock() {
                 s[index] = Slot::Started(id.to_string());
+            }
+        },
+        move |id| {
+            if let Ok(mut s) = finished_slots.lock() {
+                s[index] = Slot::Reading(id.to_string());
             }
         },
     )
@@ -400,7 +426,7 @@ async fn run_host(
     };
     if let Ok(mut s) = slots.lock() {
         if let Some(id) = lost
-            && matches!(s[index], Slot::Started(_))
+            && matches!(s[index], Slot::Started(_) | Slot::Reading(_))
         {
             let address = host.address(&id);
             match &outcome {
@@ -441,12 +467,13 @@ pub fn run(args: RunArgs, config: &LoomConfig) -> i32 {
 }
 
 async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
-    // Ctrl+C only disconnects: the runs go on, and we say how to reach
-    // them. Listening from the start also keeps a Ctrl+C during the
-    // snapshot from killing us before the temporary index is removed.
+    // Ctrl+C (and on Unix SIGTERM, as a caller's own timeout sends) only
+    // disconnects: the runs go on, and we say how to reach them. Listening
+    // from the start also keeps such a signal during the snapshot from
+    // killing us before the temporary index is removed.
     let (int_tx, mut int_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        if interrupt_signal().await {
             let _ = int_tx.send(true);
         }
     });
@@ -500,11 +527,12 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
         () = interrupted(&mut int_rx) => {
             if let Ok(mut s) = slots.lock() {
                 for (i, slot) in s.iter_mut().enumerate() {
-                    if let Slot::Started(id) = slot {
-                        let address = render::address(names[i].as_deref(), id);
-                        print_recovery(names[i].as_deref().unwrap_or(LOCAL), &address, "interrupted");
-                        *slot = Slot::Done;
+                    let label = names[i].as_deref().unwrap_or(LOCAL);
+                    let address = |id: &str| render::address(names[i].as_deref(), id);
+                    if let Some(message) = interrupt_message(label, slot, address) {
+                        eprintln!("{message}");
                     }
+                    *slot = Slot::Done;
                 }
             }
             eprintln!("loomtty: interrupted");
@@ -549,6 +577,22 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
     }
 }
 
+/// Wait for Ctrl+C, or on Unix also SIGTERM; `false` if no listener
+/// could be set up.
+async fn interrupt_signal() -> bool {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                r = tokio::signal::ctrl_c() => r.is_ok(),
+                r = term.recv() => r.is_some(),
+            };
+        }
+    }
+    tokio::signal::ctrl_c().await.is_ok()
+}
+
 /// Resolve once Ctrl+C was pressed (never, if the listener could not be
 /// set up).
 async fn interrupted(rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -582,6 +626,18 @@ fn prepare(
         &snap.commit[..12]
     );
     Ok((plans, Some(source.root)))
+}
+
+/// Load the configuration, or print why it failed and exit with `code`
+/// (`run` and `runs` own their exit statuses).
+pub(crate) fn load_config_or_exit(code: i32) -> LoomConfig {
+    match LoomConfig::load() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("error: cannot load the configuration: {e:#}");
+            std::process::exit(code);
+        }
+    }
 }
 
 fn fail(message: &str) -> i32 {
@@ -695,7 +751,8 @@ fn runs_log(host: &Host, id: &str, mode: OutputMode) -> CmdResult<i32> {
             return Err(conv.fail(e).await);
         }
         let stdout = io::stdout();
-        let result = conv::read_log_with(&mut conv, id, mode, |data| {
+        let limit = Some(request_timeout(&host.target));
+        let result = conv::read_log_with(&mut conv, id, mode, limit, |data| {
             let mut lock = stdout.lock();
             lock.write_all(data.as_bytes())
                 .and_then(|()| lock.flush())
@@ -999,6 +1056,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupt_messages_follow_where_the_run_stands() {
+        let address = |id: &str| format!("build:{id}");
+        let started = interrupt_message("build", &Slot::Started("k3".into()), address).unwrap();
+        assert!(started.contains("the run goes on"), "{started}");
+        assert!(started.contains("loomtty runs stop build:k3"), "{started}");
+        let reading = interrupt_message("build", &Slot::Reading("k3".into()), address).unwrap();
+        assert!(!reading.contains("goes on"), "{reading}");
+        assert!(!reading.contains("runs stop"), "{reading}");
+        assert!(reading.contains("loomtty runs log build:k3"), "{reading}");
+        assert_eq!(interrupt_message("build", &Slot::Pending, address), None);
+        assert_eq!(interrupt_message("build", &Slot::Done, address), None);
+    }
+
     #[tokio::test]
     async fn a_lost_connection_after_start_is_reported_with_the_id() {
         use conv::tests::{Step, with_fake_server};
@@ -1021,8 +1092,16 @@ mod tests {
         .spec;
         let (outcome, _) =
             with_fake_server(crate::rpc::tests::current_version(), steps, async |conv| {
-                let driven =
-                    conv::drive(conv, spec, true, OutputMode::Tail(200), None, |_| {}).await;
+                let driven = conv::drive(
+                    conv,
+                    spec,
+                    true,
+                    OutputMode::Tail(200),
+                    None,
+                    |_| {},
+                    |_| {},
+                )
+                .await;
                 let message = match &driven.error {
                     Some(e) => crate::rpc::describe_local_error(e, &RUN),
                     None => String::new(),

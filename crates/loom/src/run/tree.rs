@@ -303,51 +303,74 @@ pub(crate) struct Push {
 }
 
 impl Push {
-    /// The arguments after `git`. The address is always scp-style
-    /// (`host:path`): the `ssh://` form gives a Windows host a path with a
-    /// leading `/` before the drive letter.
-    pub(crate) fn args(&self) -> Vec<String> {
-        vec![
-            "-c".to_string(),
-            format!(
-                "core.sshCommand=ssh -p {} -o BatchMode=yes -o ConnectTimeout=10 \
-                 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
-                 -o ServerAliveCountMax=3",
-                self.ssh_port
-            ),
-            "push".to_string(),
-            "--force".to_string(),
-            // Not a publish: the user's pre-push hooks are not for this.
-            "--no-verify".to_string(),
-            "--quiet".to_string(),
-            format!("{}:{}", self.ssh_host, self.repo),
-            format!("{}:{RUN_REF_PREFIX}{}", self.commit, self.tree),
-        ]
+    /// The ssh command git runs for the push. It goes in `GIT_SSH_COMMAND`
+    /// on the git child: that wins over a `GIT_SSH_COMMAND` the caller
+    /// exported, which `core.sshCommand` would lose to.
+    fn ssh_command(&self) -> String {
+        format!(
+            "ssh -p {} -o BatchMode=yes -o ConnectTimeout=10 \
+             -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
+             -o ServerAliveCountMax=3",
+            self.ssh_port
+        )
+    }
+
+    /// The address: always scp-style (`host:path`), since the `ssh://`
+    /// form gives a Windows host a path with a leading `/` before the
+    /// drive letter.
+    fn remote(&self) -> String {
+        format!("{}:{}", self.ssh_host, self.repo)
+    }
+
+    /// `git push` of the snapshot from the repository at `root` to
+    /// `remote`. Settings a user config could turn on are pinned off:
+    /// recursing into submodules would push the user's own submodule
+    /// commits to their upstream, and tags or signing have no place here.
+    fn command(&self, root: &Path, remote: &str) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "push.followTags=false",
+                "push",
+                "--force",
+                // Not a publish: the user's pre-push hooks are not for this.
+                "--no-verify",
+                "--no-recurse-submodules",
+                "--no-signed",
+                "--quiet",
+                remote,
+            ])
+            .arg(format!("{}:{RUN_REF_PREFIX}{}", self.commit, self.tree))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", self.ssh_command())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
     }
 
     /// Push from the repository at `root`.
     pub(crate) fn run(&self, root: &Path) -> Result<(), String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(self.args())
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("cannot run git push: {e}"))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
-        Err(if stderr.is_empty() {
-            format!("git push failed ({})", out.status)
-        } else {
-            format!("git push failed:\n{stderr}")
-        })
+        run_push(self.command(root, &self.remote()))
     }
+}
+
+fn run_push(mut cmd: Command) -> Result<(), String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("cannot run git push: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = stderr.trim();
+    Err(if stderr.is_empty() {
+        format!("git push failed ({})", out.status)
+    } else {
+        format!("git push failed:\n{stderr}")
+    })
 }
 
 /// `RunTree.dir`: `<builds>/<tree>` with forward slashes.
@@ -633,30 +656,62 @@ mod tests {
         assert!(loom_session::run::validate_tree_name(&default_tree_name(Some("x..y"))).is_err());
     }
 
-    #[test]
-    fn push_uses_an_scp_style_address_and_keepalive() {
-        let push = Push {
+    fn sample_push() -> Push {
+        Push {
             ssh_host: "me@build".into(),
             ssh_port: 2222,
             repo: "G:/code/proj".into(),
             commit: "a".repeat(40),
             tree: "main".into(),
-        };
-        let args = push.args();
-        assert_eq!(args[0], "-c");
-        assert!(args[1].starts_with("core.sshCommand=ssh -p 2222 -o BatchMode=yes"));
-        assert!(args[1].contains("ServerAliveInterval=30"));
-        assert!(args[1].contains("ServerAliveCountMax=3"));
-        assert!(args[1].contains("StrictHostKeyChecking=accept-new"));
-        assert_eq!(&args[2..5], ["push", "--force", "--no-verify"]);
-        assert_eq!(args[6], "me@build:G:/code/proj");
-        assert_eq!(args[7], format!("{}:refs/loomtty/run/main", "a".repeat(40)));
+        }
+    }
+
+    #[test]
+    fn push_uses_an_scp_style_address_and_keepalive() {
+        let push = sample_push();
+        let cmd = push.command(Path::new("proj"), &push.remote());
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[..2], ["-C", "proj"]);
+        let push_at = args.iter().position(|a| a == "push").unwrap();
+        assert_eq!(
+            &args[push_at..push_at + 5],
+            [
+                "push",
+                "--force",
+                "--no-verify",
+                "--no-recurse-submodules",
+                "--no-signed"
+            ]
+        );
+        assert!(args.contains(&"push.followTags=false".to_string()));
+        let n = args.len();
+        assert_eq!(args[n - 2], "me@build:G:/code/proj");
+        assert_eq!(
+            args[n - 1],
+            format!("{}:refs/loomtty/run/main", "a".repeat(40))
+        );
         assert!(!args.iter().any(|a| a.starts_with("ssh://")));
+        // The ssh command goes in GIT_SSH_COMMAND on the child, so the
+        // caller's own GIT_SSH_COMMAND cannot replace port and options.
+        let ssh = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "GIT_SSH_COMMAND")
+            .and_then(|(_, v)| v)
+            .expect("GIT_SSH_COMMAND set")
+            .to_string_lossy()
+            .into_owned();
+        assert!(ssh.starts_with("ssh -p 2222 -o BatchMode=yes"), "{ssh}");
+        assert!(ssh.contains("ServerAliveInterval=30"));
+        assert!(ssh.contains("ServerAliveCountMax=3"));
+        assert!(ssh.contains("StrictHostKeyChecking=accept-new"));
     }
 
     #[test]
     fn push_delivers_to_a_local_bare_repository() {
-        // `git push` to a plain path exercises the same refspec without ssh.
+        // `git push` to a plain path exercises the same command without ssh.
         let (dir, root) = repo();
         let bare = dir.path().join("remote.git");
         g(
@@ -665,22 +720,84 @@ mod tests {
         );
         std::fs::write(root.join("a.txt"), "pushed\n").unwrap();
         let snap = snapshot_with(&root, false, &temp_path(dir.path())).unwrap();
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&root)
-            .args([
-                "push",
-                "--force",
-                "--quiet",
-                bare.to_str().unwrap(),
-                &format!("{}:{RUN_REF_PREFIX}main", snap.commit),
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
+        let push = Push {
+            commit: snap.commit.clone(),
+            ..sample_push()
+        };
+        run_push(push.command(&root, bare.to_str().unwrap())).unwrap();
         assert_eq!(
             g(&bare, &["rev-parse", "refs/loomtty/run/main"]),
             snap.commit
+        );
+    }
+
+    #[test]
+    fn push_never_pushes_the_users_submodule_commits() {
+        let (dir, root) = repo();
+        // A submodule whose upstream is a local bare repository.
+        let upstream_src = dir.path().join("lib-src");
+        std::fs::create_dir_all(&upstream_src).unwrap();
+        g(&upstream_src, &["init", "-q", "-b", "main"]);
+        g(&upstream_src, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(upstream_src.join("lib.txt"), "lib\n").unwrap();
+        g(&upstream_src, &["add", "-A"]);
+        g(&upstream_src, &["commit", "-q", "-m", "lib"]);
+        let upstream = dir.path().join("lib.git");
+        g(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                upstream_src.to_str().unwrap(),
+                upstream.to_str().unwrap(),
+            ],
+        );
+        let published = g(&upstream, &["rev-parse", "refs/heads/main"]);
+        g(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                upstream.to_str().unwrap(),
+                "lib",
+            ],
+        );
+        g(&root, &["commit", "-q", "-m", "add lib"]);
+        // An unpushed commit inside the submodule, and a config that asks
+        // git to push submodules along.
+        let lib = root.join("lib");
+        g(&lib, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(lib.join("lib.txt"), "local\n").unwrap();
+        g(&lib, &["commit", "-q", "-am", "local only"]);
+        g(&root, &["config", "submodule.recurse", "true"]);
+        g(&root, &["config", "push.recurseSubmodules", "on-demand"]);
+
+        let bare = dir.path().join("remote.git");
+        g(
+            dir.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        let snap = snapshot_with(&root, false, &temp_path(dir.path())).unwrap();
+        let push = Push {
+            commit: snap.commit.clone(),
+            ..sample_push()
+        };
+        let mut cmd = push.command(&root, bare.to_str().unwrap());
+        // Local file transport, which the submodule push would use.
+        cmd.env("GIT_ALLOW_PROTOCOL", "file");
+        run_push(cmd).unwrap();
+        assert_eq!(
+            g(&bare, &["rev-parse", "refs/loomtty/run/main"]),
+            snap.commit
+        );
+        assert_eq!(
+            g(&upstream, &["rev-parse", "refs/heads/main"]),
+            published,
+            "the submodule's upstream was pushed to"
         );
     }
 

@@ -237,20 +237,20 @@ pub(crate) async fn handle_client<R, W>(
     let mut writer = BufWriter::new(writer);
 
     // Read ClientHello (version + viewport + session name)
-    let hello = match codec::read_client_hello(&mut reader).await {
-        Ok((codec::VersionCompat::Exact(v), h)) => {
+    let (hello, peer_version) = match codec::read_client_hello_version(&mut reader).await {
+        Ok((codec::VersionCompat::Exact(v), h, version)) => {
             log::info!("client handshake ok (v{v}), session={}", h.session_name);
-            h
+            (h, version)
         }
-        Ok((codec::VersionCompat::PatchMismatch { peer, local }, h)) => {
+        Ok((codec::VersionCompat::PatchMismatch { peer, local }, h, version)) => {
             log::warn!("client version {peer} differs from server {local} (patch mismatch)");
-            h
+            (h, version)
         }
-        Ok((codec::VersionCompat::MinorMismatch { peer, local }, h)) => {
+        Ok((codec::VersionCompat::MinorMismatch { peer, local }, h, version)) => {
             log::warn!(
                 "client version {peer} differs from server {local} (minor mismatch, may be unstable)"
             );
-            h
+            (h, version)
         }
         Err(e) => {
             log::debug!("client hello rejected: {e}");
@@ -321,6 +321,7 @@ pub(crate) async fn handle_client<R, W>(
                 flow: flow.clone(),
                 stall: StallTracker::default(),
                 flow_acked: None,
+                peer_version,
             },
         );
 

@@ -244,6 +244,7 @@ mod tests {
             flow: Default::default(),
             stall: Default::default(),
             flow_acked: None,
+            peer_version: loom_protocol::codec::MIN_RUN_VERSION,
         }
     }
 

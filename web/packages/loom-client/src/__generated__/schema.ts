@@ -298,7 +298,7 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "running", jsName: "running", type: { kind: "bool" } },
     { name: "pane_count", jsName: "paneCount", type: { kind: "u64" } },
     { name: "client_count", jsName: "clientCount", type: { kind: "u64" } },
-    { name: "ephemeral", jsName: "ephemeral", type: { kind: "bool" } },
+    { name: "ephemeral", jsName: "ephemeral", type: { kind: "option", of: { kind: "bool" } } },
   ] },
   TemplateInfo: { kind: "struct", fields: [
     { name: "name", jsName: "name", type: { kind: "str" } },

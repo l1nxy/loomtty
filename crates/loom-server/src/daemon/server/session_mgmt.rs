@@ -98,7 +98,7 @@ impl Server {
                     running: true,
                     pane_count: sess.panes.len(),
                     client_count,
-                    ephemeral: sess.ephemeral,
+                    ephemeral: Some(sess.ephemeral),
                 }
             })
             .collect();
@@ -141,13 +141,15 @@ impl Server {
                             running: false,
                             pane_count: 0,
                             client_count: 0,
-                            ephemeral: false,
+                            ephemeral: Some(false),
                         });
                     }
                 }
             }
         }
 
+        let peer_version = self.clients.get(&client_id).map_or(0, |c| c.peer_version);
+        let sessions = session_list_for(peer_version, sessions);
         responses.push(ServerResponse::SendToClient(
             client_id,
             ServerMessage::SessionList { sessions },
@@ -298,4 +300,20 @@ impl Server {
             });
         }
     }
+}
+
+/// The session list as a client of `peer_version` decodes it. A client
+/// older than the run feature rejects the longer `SessionInfo` and knows
+/// nothing of ephemeral sessions: it gets neither the flag nor them.
+pub(super) fn session_list_for(
+    peer_version: u32,
+    mut sessions: Vec<SessionInfo>,
+) -> Vec<SessionInfo> {
+    if peer_version < loom_protocol::codec::MIN_RUN_VERSION {
+        sessions.retain(|s| !s.is_ephemeral());
+        for s in &mut sessions {
+            s.ephemeral = None;
+        }
+    }
+    sessions
 }

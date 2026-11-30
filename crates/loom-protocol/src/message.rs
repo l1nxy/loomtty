@@ -902,7 +902,10 @@ pub struct PeerLogEntry {
 /// What [`ClientMessage::RunStart`] runs.
 ///
 /// **Wire-format invariant.** Positional msgpack array: only ever append
-/// fields (with `#[serde(default)]`).
+/// fields (with `#[serde(default)]`). That lets a newer reader decode an
+/// older, shorter array; an older reader rejects a longer one
+/// (`LengthMismatch`), so a client may send an appended field only to a
+/// server whose version knows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSpec {
     /// Program and arguments, passed as they are (no shell).
@@ -939,7 +942,10 @@ pub struct RunTree {
 /// [`ServerMessage::RunList`].
 ///
 /// **Wire-format invariant.** Positional msgpack array: only ever append
-/// fields (with `#[serde(default)]`).
+/// fields (with `#[serde(default)]`). That lets a newer reader decode an
+/// older, shorter array; an older reader rejects a longer one
+/// (`LengthMismatch`), so the server may send an appended field only to
+/// clients whose version knows it (as [`SessionInfo::ephemeral`] does).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunInfo {
     /// 12 characters `[0-9a-z]`; empty for a request rejected before it
@@ -1036,9 +1042,23 @@ pub struct SessionInfo {
     pub client_count: usize,
     /// A temporary session (such as the one `loomtty run` uses): never
     /// saved or restored, and skipped when a client picks a session to
-    /// attach to automatically.
-    #[serde(default)]
-    pub ephemeral: bool,
+    /// attach to automatically. See [`SessionInfo::is_ephemeral`].
+    ///
+    /// Sent only to clients of [`MIN_RUN_VERSION`] or newer: a 0.3 client
+    /// decodes a four-element array and rejects a longer one, so for it
+    /// the server leaves this `None` (not encoded) and drops ephemeral
+    /// sessions from the list.
+    ///
+    /// [`MIN_RUN_VERSION`]: crate::codec::MIN_RUN_VERSION
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+}
+
+impl SessionInfo {
+    /// Whether the server marked this session as ephemeral.
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral == Some(true)
+    }
 }
 
 /// Detailed session info returned by GetSessionInfo IPC command.

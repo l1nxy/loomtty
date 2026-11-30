@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::daemon::client::ClientState;
+use crate::daemon::server::session_mgmt::session_list_for;
 use bytes::Bytes;
 use loom_term::pane::TerminalColors;
 use std::fs;
@@ -202,6 +203,7 @@ fn client_state(id: u64, tx: mpsc::Sender<Bytes>, session: &str) -> ClientState 
         flow: Default::default(),
         stall: Default::default(),
         flow_acked: None,
+        peer_version: loom_protocol::codec::MIN_RUN_VERSION,
     }
 }
 
@@ -827,6 +829,25 @@ async fn tail_while_running_includes_the_screen() {
 
 // ── Ephemeral session ───────────────────────────────────────────────
 
+#[test]
+fn old_clients_get_session_info_they_decode() {
+    let info = |name: &str, ephemeral| SessionInfo {
+        name: name.into(),
+        running: true,
+        pane_count: 1,
+        client_count: 0,
+        ephemeral: Some(ephemeral),
+    };
+    let list = || vec![info("work", false), info("jobs", true)];
+    let old = session_list_for(loom_protocol::codec::pack_version(0, 3, 9), list());
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].name, "work");
+    assert_eq!(old[0].ephemeral, None, "not encoded for a 0.3 client");
+    let new = session_list_for(loom_protocol::codec::MIN_RUN_VERSION, list());
+    assert_eq!(new.len(), 2);
+    assert!(new[1].is_ephemeral());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_session_is_ephemeral_and_never_picked() {
     let h = Harness::new().await;
@@ -854,8 +875,27 @@ async fn run_session_is_ephemeral_and_never_picked() {
     match recv(&mut rx).await {
         ServerMessage::SessionList { sessions } => {
             let jobs = sessions.iter().find(|s| s.name == "jobs").expect("listed");
-            assert!(jobs.ephemeral);
+            assert!(jobs.is_ephemeral());
             assert_eq!(jobs.pane_count, 2);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // A 0.3 client gets a list it decodes: no ephemeral flag (so four
+    // fields per entry) and no ephemeral session.
+    let (tx, mut old_rx) = mpsc::channel(16);
+    h.state.lock().await.clients.insert(
+        3,
+        ClientState {
+            peer_version: loom_protocol::codec::pack_version(0, 3, 0),
+            ..client_state(3, tx, CONTROL)
+        },
+    );
+    h.request(3, ClientMessage::ListSessions { all: false })
+        .await;
+    match recv(&mut old_rx).await {
+        ServerMessage::SessionList { sessions } => {
+            assert!(sessions.iter().all(|s| s.ephemeral.is_none()));
+            assert!(!sessions.iter().any(|s| s.name == "jobs"));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -895,6 +935,36 @@ async fn idle_shutdown_waits_for_active_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_with_other_cells_does_not_reflow_a_run_pane() {
+    let h = Harness::new().await;
+    let mut rx = h.connect(1).await;
+    h.start(1, spec(quiet(60)), false).await;
+    let id = expect_started(&mut rx).await;
+    let slot = h.pane_of(&id).await;
+    {
+        let mut guard = h.state.lock().await;
+        let s = &mut *guard;
+        let (tx, _viewer_rx) = mpsc::channel(16);
+        s.clients.insert(
+            2,
+            ClientState {
+                cell_width: 9.0,
+                cell_height: 18.0,
+                ..client_state(2, tx, "jobs")
+            },
+        );
+        let jobs = s.sessions.get_mut("jobs").unwrap();
+        jobs.resize_all_panes(&mut s.clients);
+        assert_eq!(jobs.panes[&slot.pane_id].grid_cols(), 200);
+        s.clients.remove(&2);
+        let jobs = s.sessions.get_mut("jobs").unwrap();
+        jobs.resize_all_panes(&mut s.clients);
+        assert_eq!(jobs.panes[&slot.pane_id].grid_cols(), 200);
+    }
+    h.request(1, ClientMessage::RunStop { id }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_named_session_keeps_its_layout() {
     let h = Harness::new().await;
     let mut rx = h.connect(1).await;
@@ -905,29 +975,34 @@ async fn a_named_session_keeps_its_layout() {
             Session::new("work", "", 8.0, TerminalColors::default()),
         );
     }
+    let mut other = h.connect(2).await;
+    // The command stays alive until the layout was inspected: once it ends,
+    // its pane goes and the then-empty session may go with it.
     h.start(
         1,
         RunSpec {
             session: "work".into(),
-            ..spec(print_and_exit())
+            ..spec(print_then_wait(60))
         },
         true,
     )
     .await;
     let id = expect_started(&mut rx).await;
+    let slot = h.pane_of(&id).await;
+    h.wait_output(2, &mut other, &id, "first").await;
     {
         let s = h.state.lock().await;
         let work = &s.sessions["work"];
         assert!(!work.ephemeral);
-        if let Some(slot) = s.runs.active.get(&id).and_then(|r| r.pane.clone()) {
-            assert_eq!(slot.session, "work");
-            assert!(work.panes.contains_key(&slot.pane_id));
-        }
+        assert_eq!(slot.session, "work");
+        assert!(work.panes.contains_key(&slot.pane_id));
     }
+    h.request(2, ClientMessage::RunStop { id: id.clone() })
+        .await;
     let (info, _) = expect_finished(&mut rx).await;
     assert_eq!(info.id, id);
     assert_eq!(info.session, "work");
-    assert_eq!(info.reason, Some(RunEnd::Exited));
+    assert_eq!(info.reason, Some(RunEnd::Stopped));
 }
 
 // ── Log reads ───────────────────────────────────────────────────────
@@ -1446,6 +1521,30 @@ async fn a_foreign_build_dir_is_refused_untouched() {
         "foreign edit\n"
     );
 
+    // A worktree of the same repository that loomtty did not create.
+    let own = h.tmp.path().join("own");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "mine",
+            &own.to_string_lossy(),
+            &head,
+        ],
+    );
+    fs::write(own.join("file.txt"), "own edit\n").unwrap();
+    let (_, info, _) = tree_run(&h, &mut rx, tree_spec(&repo, &own, &head, cat_file())).await;
+    assert_eq!(info.reason, Some(RunEnd::TreeFailed));
+    assert!(info.message.contains("did not create"), "{}", info.message);
+    assert_eq!(
+        fs::read_to_string(own.join("file.txt")).unwrap(),
+        "own edit\n"
+    );
+    assert_eq!(git(&own, &["symbolic-ref", "--short", "HEAD"]), "mine");
+
     // A plain directory.
     let plain = h.tmp.path().join("plain");
     fs::create_dir_all(&plain).unwrap();
@@ -1488,14 +1587,14 @@ async fn stopping_during_preparation_releases_the_lock() {
     let h = Harness::new().await;
     let mut rx = h.connect(1).await;
     let (repo, head) = make_repo(h.tmp.path(), "repo");
-    // A slow checkout: the post-checkout hook sleeps.
-    let hook = repo.join(".git").join("hooks").join("post-checkout");
-    fs::write(&hook, "#!/bin/sh\nsleep 5\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // A slow checkout: the post-checkout hook (a process git starts) sleeps,
+    // then leaves a file behind unless it is ended together with git.
+    let late = h.tmp.path().join("late.txt");
+    write_hook(
+        &repo,
+        "post-checkout",
+        &format!("sleep 3\necho late > '{}'\n", sh_path(&late)),
+    );
     let dir = h.tmp.path().join("builds").join("slow");
     let started = Instant::now();
     h.start(1, tree_spec(&repo, &dir, &head, cat_file()), true)
@@ -1529,4 +1628,36 @@ async fn stopping_during_preparation_releases_the_lock() {
         &run_tree::dir_key(&dir.to_string_lossy()),
     );
     drop(run_tree::acquire_lock(&lock, "eeeeeeeeeeee").expect("lock released"));
+    drop(s);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!late.exists(), "the hook outlived the stopped run");
+}
+
+/// A path as a POSIX shell (also git's `sh` on Windows) takes it.
+fn sh_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn write_hook(repo: &Path, name: &str, body: &str) {
+    let hook = repo.join(".git").join("hooks").join(name);
+    fs::write(&hook, format!("#!/bin/sh\n{body}")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hook_left_running_does_not_hold_up_the_run() {
+    let h = Harness::new().await;
+    let mut rx = h.connect(1).await;
+    let (repo, head) = make_repo(h.tmp.path(), "repo");
+    // The background job inherits git's output pipes and keeps them open.
+    write_hook(&repo, "post-checkout", "(sleep 45) &\n");
+    let dir = h.tmp.path().join("builds").join("hook");
+    let started = Instant::now();
+    let (_, info, _) = tree_run(&h, &mut rx, tree_spec(&repo, &dir, &head, cat_file())).await;
+    assert_eq!(info.reason, Some(RunEnd::Exited), "{}", info.message);
+    assert!(started.elapsed() < Duration::from_secs(20));
 }

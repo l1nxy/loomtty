@@ -268,7 +268,7 @@ export interface SessionInfo {
   running: boolean;
   paneCount: bigint;
   clientCount: bigint;
-  ephemeral: boolean;
+  ephemeral: (boolean | null);
 }
 
 export interface TemplateInfo {

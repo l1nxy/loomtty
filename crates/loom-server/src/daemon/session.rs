@@ -430,6 +430,23 @@ impl Session {
             "resize_all_panes: viewport={vw}x{vh} cell={cw}x{ch} inset={}",
             self.pane_inset
         );
+        if self.ephemeral {
+            // Run columns keep RUN_PANE_COLS columns whatever the cell
+            // width of whoever watches: a reflow would cost log lines.
+            let run_px = f32::from(RUN_PANE_COLS) * cw + self.pane_inset;
+            for ws in &mut self.workspaces.workspaces {
+                for col in &mut ws.columns {
+                    let holds_run = col
+                        .tiles
+                        .iter()
+                        .any(|t| self.panes.get(&t.pane_id).is_some_and(|p| p.is_run_pane()));
+                    if holds_run {
+                        col.width = ColumnWidth::Fixed(f64::from(run_px));
+                        col.set_rendered_width(run_px);
+                    }
+                }
+            }
+        }
         for ws in &self.workspaces.workspaces {
             let inner_vw = ws.inner_viewport_width();
             for col in &ws.columns {
@@ -988,6 +1005,7 @@ mod tests {
             flow: Default::default(),
             stall: Default::default(),
             flow_acked: None,
+            peer_version: loom_protocol::codec::MIN_RUN_VERSION,
         }
     }
 

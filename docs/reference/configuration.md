@@ -249,12 +249,13 @@ repository root) on that host. Paths are on the remote host.
 
 | Key | Type | Default | Description |
 | --- | ---- | ------- | ----------- |
-| `repo` | string | — | Any clone of the project on the host. The working tree is pushed into it; build directories are its linked worktrees. |
-| `builds` | string | — | Parent directory of the build directories, one per tree name. |
+| `repo` | string | — | Absolute path of any clone of the project on the host. The working tree is pushed into it; build directories are its linked worktrees. |
+| `builds` | string | — | Absolute path of the parent directory of the build directories, one per tree name. |
 | `env` | table | `{}` | Extra environment variables for runs in this repository, applied before `--env` from the command line. |
 
-`repo` and `builds` must be non-empty, must not start with `-`, and must not
-contain a newline, NUL or single quote.
+`repo` and `builds` must be absolute paths on the host (`/...`, `X:/...`,
+`X:\...` or `\\server\share\...`; not `~` or relative), and must not contain
+a newline, NUL or single quote.
 
 ```toml
 [[remote.hosts]]

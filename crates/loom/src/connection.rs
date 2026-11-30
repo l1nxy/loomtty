@@ -58,7 +58,7 @@ fn classify_disconnect(
 /// Classify an ssh stderr tail into a `DisconnectReason`. Anchored to the
 /// canonical OpenSSH error strings so we don't chase locale-translated text —
 /// those are stable across versions.
-fn classify_ssh_stderr(tail: &str) -> Option<DisconnectReason> {
+pub(crate) fn classify_ssh_stderr(tail: &str) -> Option<DisconnectReason> {
     let lower = tail.to_ascii_lowercase();
     // Keep a short human summary rather than the whole ring buffer.
     let summary = tail
@@ -128,7 +128,7 @@ where
 /// and `probe_remote` can't drift on the details (stderr must be read or
 /// ssh blocks; kill must precede wait; the drain task must be awaited
 /// before snapshotting the tail).
-struct SshTunnel {
+pub(crate) struct SshTunnel {
     child: tokio::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::process::ChildStdout>,
@@ -140,7 +140,7 @@ impl SshTunnel {
     /// Spawn `ssh -p PORT -W 127.0.0.1:REMOTE [extra_opts…] -- HOST` with
     /// all three std streams piped. `extra_opts` is forwarded verbatim
     /// between the base forwarding flags and the `--` separator.
-    async fn spawn(
+    pub(crate) async fn spawn(
         host: &str,
         remote_port: u16,
         ssh_port: u16,
@@ -185,17 +185,24 @@ impl SshTunnel {
 
     /// Consume the stdio pair so the caller can hand them to a protocol
     /// helper. Callable once.
-    fn take_stdio(&mut self) -> (tokio::process::ChildStdin, tokio::process::ChildStdout) {
+    pub(crate) fn take_stdio(
+        &mut self,
+    ) -> (tokio::process::ChildStdin, tokio::process::ChildStdout) {
         (
             self.stdin.take().expect("stdio already taken"),
             self.stdout.take().expect("stdio already taken"),
         )
     }
 
+    /// What ssh has written to stderr so far, while it may still run.
+    pub(crate) fn stderr_so_far(&self) -> String {
+        self.tail.snapshot()
+    }
+
     /// Kill ssh, wait for it to exit, await the stderr drain, and return the
     /// exit status alongside the trimmed tail. Invariant: after this returns,
     /// no background resources from this tunnel are still running.
-    async fn shutdown(mut self) -> (Option<std::process::ExitStatus>, String) {
+    pub(crate) async fn shutdown(mut self) -> (Option<std::process::ExitStatus>, String) {
         self.shutdown_inner().await
     }
 

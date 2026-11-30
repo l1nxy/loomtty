@@ -142,6 +142,105 @@ isn't reachable. `list-prompts` returning nothing means shell integration isn't
 active in that pane.
 :::
 
+## Peer mailbox
+
+### `loomtty peer`
+
+Named, durable mailboxes inside `loomtty-server`, so agents (or scripts) can
+hand work to each other and wait for the answer without polling. See
+[Peer Mailboxes](/guide/peer-mailbox) for the model. Add `--json` to any
+subcommand to print the server's reply as JSON.
+
+```bash
+loomtty peer send <to> --from <me> [-s SUBJECT] [-f FILE] [--reply-to ID] [--json]
+loomtty peer recv <me> [--wait] [--timeout SECS] [--json]
+loomtty peer ls [HOST] [--json]
+loomtty peer log [[HOST:]NAME] [-n 20] [--json]
+```
+
+| Subcommand | Arguments | Description |
+| ---------- | --------- | ----------- |
+| `send` | `<to>` | Send a message. The body is read from `-f FILE`, else from stdin. Prints the delivery status and the new message id. |
+| `recv` | `<me>` | Take the messages queued in mailbox `<me>` on this machine and print them. |
+| `ls` | `[HOST]` | List the mailboxes on this machine (or on `HOST`): waiting receiver, unread count, last seen. |
+| `log` | `[[HOST:]NAME]` | Recent messages of one mailbox, or of every mailbox on this machine when no name is given (oldest first). |
+
+**Addresses.** `name` is a mailbox on this machine; `host:name` is a mailbox
+on another machine, where `host` is the `name` of a saved `[[remote.hosts]]`
+entry (or this machine's own `[peer] host`). Mailbox and host names follow the
+session-name rule (lowercase letters, digits and `-`, at most 64 characters) and
+may not be a Windows device name (`con`, `nul`, `com1`, …). `recv` always takes
+a bare name: waiting happens on the local machine.
+
+**`send` flags**
+
+| Flag | Default | Description |
+| ---- | ------- | ----------- |
+| `--from <name>` | `$LOOM_PEER_NAME` | Your mailbox name (required one way or the other). The sender is stamped as `<[peer] host>:<name>` when `[peer] host` is set, else just `<name>`. |
+| `-s`, `--subject <text>` | first non-empty body line | One line, no control characters, at most 256 bytes. A derived subject has tabs turned into spaces, control characters removed and is cut to 256 bytes. |
+| `-f`, `--file <path>` | stdin | Read the body from a file. The body must be UTF-8 text of at most 512 KiB; larger content should be sent as a file path or a git ref. |
+| `--reply-to <id>` | — | The message being answered; the reply joins its thread. |
+
+Sending to another machine requires `[peer] host` on this machine (otherwise
+the recipient could not reply) and `[remote] enabled = true` on the receiving
+machine. The output names the outcome:
+
+```text
+delivered (builder is waiting)  id k3f9a2-x81mqd
+queued (build:builder last seen 3m ago, 2 unread)  id k3f9a2-x81mqd
+queued (nobody has used the name "bulider" on build yet)  id k3f9a2-x81mqd
+```
+
+**`recv` flags**
+
+| Flag | Default | Description |
+| ---- | ------- | ----------- |
+| `--wait` | off | If the mailbox is empty, wait until a message arrives. Only one waiter per name: a newer `recv --wait` takes over an older one. |
+| `--timeout <secs>` | none | With `--wait`: give up after this many seconds (exit status 3). |
+
+Each message is framed by lines carrying a random marker that changes on
+every call, so a message body cannot fake the end of a message:
+
+```text
+=== [7f3a] message 1/2  id k3f9a2-x81mqd  thread k3f9a2  from build:builder  2026-11-30 16:40:12
+=== [7f3a] subject: build result
+=== [7f3a] file: /home/me/.local/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md
+<body>
+=== [7f3a] end  (1 more queued)
+```
+
+A `reply to: <id>` line follows the subject on replies. Bodies over 8 KiB are
+cut at a line break and followed by `body truncated (N bytes total): read the
+file above`; the `file` line names the full message on the receiving machine.
+
+**`recv` exit status**
+
+| Code | Meaning |
+| ---- | ------- |
+| `0` | Messages were printed. |
+| `1` | Error (server not running, connection lost, invalid name, …). |
+| `2` | Invalid command-line usage. |
+| `3` | The mailbox was empty (without `--wait`), or `--timeout` expired. |
+| `4` | A newer `recv --wait` for the same name took over this one. |
+
+`send`, `ls` and `log` exit with `0` on success, `1` on error and `2` on
+invalid usage.
+
+**`log` flags**
+
+| Flag | Default | Description |
+| ---- | ------- | ----------- |
+| `-n`, `--limit <n>` | `20` | Number of (newest) entries to show. |
+
+`log` columns are `TIME`, `STATE` (`queued`, `delivered` or `read`), `FROM`,
+`TO`, `ID` and `SUBJECT`; the thread is the first six characters of the id.
+`--json` adds each message's file path.
+
+**Requirements.** Both ends run loomtty 0.3.0 or newer (an older server is
+reported as such). Cross-machine requests go through
+`ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh must log in without a
+prompt (keys or an agent).
+
 ## The server daemon
 
 `loomtty-server` is normally **auto-started** by the client — you rarely run it
@@ -168,3 +267,4 @@ by hand. When you do, these flags apply:
 - [Keybindings](/guide/keybindings) — in-session keys
 - [Configuration](/reference/configuration) — `config.toml` options
 - [Remote & Predictive Echo](/guide/remote-attach) — remote attach setup
+- [Peer Mailboxes](/guide/peer-mailbox) — messages between agents

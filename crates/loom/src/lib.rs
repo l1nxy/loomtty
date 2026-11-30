@@ -19,6 +19,7 @@ mod grid;
 mod init;
 #[cfg(target_os = "macos")]
 mod macos;
+mod peer;
 mod recent_hosts;
 mod remote_kcp;
 
@@ -163,6 +164,13 @@ pub fn run(cli: CliCommand) -> Result<()> {
                 return control::run_command_wait(msg, json);
             }
             return control::run_control_command(msg, json);
+        }
+        CliCommand::Peer { subcommand, json } => {
+            let mut config = LoomConfig::load()?;
+            sanitize_remote_hosts(&mut config);
+            // `peer` owns its exit status (3 = empty / timeout, 4 =
+            // preempted), so it reports its own errors and exits here.
+            std::process::exit(peer::run(subcommand, json, &config));
         }
         CliCommand::Delete { session_name } => {
             let dir = loom_protocol::transport::state_dir();

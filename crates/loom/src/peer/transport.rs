@@ -246,8 +246,9 @@ where
 
 /// Handshake as a `__control__` client, check the server is new enough,
 /// send `msg` and wait for its reply. Frames that are not a peer reply
-/// (data frames, unrelated or undecodable control messages) are skipped.
-/// A too-old server gets nothing beyond the hello.
+/// (data frames, unrelated or undecodable control messages) are skipped;
+/// a peer reply that does not decode is an error. A too-old server gets
+/// nothing beyond the hello.
 pub(crate) async fn exchange<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -292,7 +293,9 @@ where
 /// message and for a server message this build cannot decode (a message
 /// type added by a newer server, which may send it to every client): its
 /// payload was read in full, so the stream stays in sync and the wait
-/// goes on. A bad header or an I/O error is returned.
+/// goes on. A bad header or an I/O error is returned, and so is a peer
+/// reply that does not decode: skipping it would leave `recv --wait`
+/// waiting forever for a reply that already came.
 async fn read_server_msg<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<ServerMessage>> {
@@ -324,7 +327,64 @@ async fn read_server_msg<R: AsyncRead + Unpin>(
     if tag != codec::TAG_SERVER_MSG {
         return Ok(None);
     }
-    Ok(rmp_serde::from_slice(&payload).ok())
+    match rmp_serde::from_slice(&payload) {
+        Ok(msg) => Ok(Some(msg)),
+        Err(e) => match variant_name(&payload) {
+            Some(name) if PEER_REPLY_NAMES.contains(&name) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot decode the server's {name} reply ({e}); \
+                     the server is probably a newer loomtty version"
+                ),
+            )),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// The wire names of the messages [`is_peer_reply`] accepts.
+const PEER_REPLY_NAMES: &[&str] = &[
+    "PeerSendResult",
+    "PeerMessages",
+    "PeerListReply",
+    "PeerLogReply",
+    "Error",
+];
+
+/// The variant name of an encoded `ServerMessage`, without decoding the
+/// rest. rmp-serde writes a unit variant as its name (a string) and any
+/// other variant as a one-entry map keyed by its name.
+fn variant_name(payload: &[u8]) -> Option<&str> {
+    let (&marker, rest) = payload.split_first()?;
+    let rest = match marker {
+        // fixmap with one entry
+        0x81 => rest,
+        // map16 / map32 with one entry
+        0xde if rest.get(..2)? == [0, 1] => &rest[2..],
+        0xdf if rest.get(..4)? == [0, 0, 0, 1] => &rest[4..],
+        _ => payload,
+    };
+    msgpack_str(rest)
+}
+
+/// A MessagePack string (fixstr / str8 / str16 / str32) at the start of
+/// `bytes`.
+fn msgpack_str(bytes: &[u8]) -> Option<&str> {
+    let (&marker, rest) = bytes.split_first()?;
+    let (len, rest) = match marker {
+        0xa0..=0xbf => (usize::from(marker & 0x1f), rest),
+        0xd9 => (usize::from(*rest.first()?), &rest[1..]),
+        0xda => {
+            let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?);
+            (usize::from(len), &rest[2..])
+        }
+        0xdb => {
+            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+            (usize::try_from(len).ok()?, &rest[4..])
+        }
+        _ => return None,
+    };
+    std::str::from_utf8(rest.get(..len)?).ok()
 }
 
 fn is_peer_reply(msg: &ServerMessage) -> bool {
@@ -454,7 +514,7 @@ fn nothing_listens(target: &SshTarget) -> String {
 mod tests {
     use super::*;
     use loom_protocol::codec::Frame;
-    use loom_protocol::message::{PeerInfo, PeerRecvReason, SessionInfo};
+    use loom_protocol::message::{PeerDelivery, PeerInfo, PeerRecvReason, SessionInfo};
 
     fn ssh_target() -> SshTarget {
         SshTarget {
@@ -613,6 +673,139 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(ExchangeError::Io(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn exchange_fails_on_a_peer_reply_it_cannot_decode() {
+        let reply = ServerMessage::PeerMessages {
+            messages: vec![],
+            remaining: 0,
+            reason: PeerRecvReason::Timeout,
+        };
+        let recv = || ClientMessage::PeerRecv {
+            name: "main".into(),
+            wait: true,
+            timeout_ms: None,
+        };
+        // A newer server changed the reply's shape: the reply came, but
+        // this build cannot read it. Waiting on would wait forever.
+        let changed = rmp_serde::to_vec(&std::collections::BTreeMap::from([(
+            "PeerMessages",
+            "garbage",
+        )]))
+        .unwrap();
+        assert!(rmp_serde::from_slice::<ServerMessage>(&changed).is_err());
+        let (result, _) = run_fake(
+            current_version(),
+            Script::RawThenReply(
+                raw_frame(codec::TAG_SERVER_MSG, &changed),
+                vec![reply.clone()],
+            ),
+            recv(),
+        )
+        .await;
+        match result {
+            Err(ExchangeError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                let text = e.to_string();
+                assert!(text.contains("cannot decode the server's PeerMessages reply"));
+                assert!(text.contains("probably a newer loomtty version"), "{text}");
+            }
+            other => panic!("expected an InvalidData error, got {other:?}"),
+        }
+
+        // Other undecodable messages are still skipped, including ones
+        // whose name cannot be read at all.
+        let future = rmp_serde::to_vec(&std::collections::BTreeMap::from([(
+            "SomeFutureBroadcast",
+            std::collections::BTreeMap::from([("field", 1u8)]),
+        )]))
+        .unwrap();
+        assert!(rmp_serde::from_slice::<ServerMessage>(&future).is_err());
+        let mut raw = raw_frame(codec::TAG_SERVER_MSG, &future);
+        raw.extend(raw_frame(codec::TAG_SERVER_MSG, &[0xc1, 0x00]));
+        raw.extend(raw_frame(codec::TAG_SERVER_MSG, &[0x82, 0xa1, b'a']));
+        let (result, _) = run_fake(
+            current_version(),
+            Script::RawThenReply(raw, vec![reply]),
+            recv(),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Ok(ServerMessage::PeerMessages {
+                    reason: PeerRecvReason::Timeout,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn variant_names_are_read_from_the_encoding() {
+        // rmp-serde: a variant with data is a one-entry map keyed by its
+        // name, a unit variant is its bare name.
+        let error = rmp_serde::to_vec(&ServerMessage::Error {
+            message: "x".into(),
+        })
+        .unwrap();
+        assert_eq!(error[..7], [0x81, 0xa5, b'E', b'r', b'r', b'o', b'r']);
+        let shutdown = rmp_serde::to_vec(&ServerMessage::ServerShutdown).unwrap();
+        assert_eq!(shutdown[0], 0xa0 | 14);
+        assert_eq!(variant_name(&shutdown), Some("ServerShutdown"));
+
+        let replies = [
+            ServerMessage::PeerSendResult {
+                id: "aaaaaa-bbbbbb".into(),
+                thread: "aaaaaa".into(),
+                status: PeerDelivery::Delivered,
+            },
+            ServerMessage::PeerMessages {
+                messages: vec![],
+                remaining: 0,
+                reason: PeerRecvReason::Empty,
+            },
+            ServerMessage::PeerListReply {
+                host: String::new(),
+                peers: vec![],
+            },
+            ServerMessage::PeerLogReply { entries: vec![] },
+            ServerMessage::Error {
+                message: String::new(),
+            },
+        ];
+        let names: Vec<&str> = replies
+            .iter()
+            .map(|r| {
+                assert!(is_peer_reply(r));
+                let bytes = rmp_serde::to_vec(r).unwrap();
+                PEER_REPLY_NAMES
+                    .iter()
+                    .copied()
+                    .find(|&n| variant_name(&bytes) == Some(n))
+                    .unwrap_or_else(|| panic!("no name read from {r:?}"))
+            })
+            .collect();
+        assert_eq!(names, PEER_REPLY_NAMES);
+
+        // str8 / str16 names and map16 / map32 headers.
+        assert_eq!(variant_name(&[0xd9, 2, b'h', b'i']), Some("hi"));
+        assert_eq!(
+            variant_name(&[0xde, 0, 1, 0xda, 0, 2, b'h', b'i']),
+            Some("hi")
+        );
+        assert_eq!(
+            variant_name(&[0xdf, 0, 0, 0, 1, 0xdb, 0, 0, 0, 2, b'h', b'i']),
+            Some("hi")
+        );
+        // Truncated, not a map of one, not a string.
+        assert_eq!(variant_name(&[0x81, 0xa5, b'E']), None);
+        assert_eq!(variant_name(&[0x82, 0xa1, b'a']), None);
+        assert_eq!(variant_name(&[0xde, 0]), None);
+        assert_eq!(variant_name(&[0x93]), None);
+        assert_eq!(variant_name(&[]), None);
     }
 
     #[tokio::test]

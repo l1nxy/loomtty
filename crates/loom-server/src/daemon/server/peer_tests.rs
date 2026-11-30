@@ -759,19 +759,30 @@ fn an_original_left_in_new_after_delivery_is_not_delivered_again() {
     let ServerMessage::PeerListReply { peers, .. } = reply(&mut rx) else {
         panic!("expected PeerListReply");
     };
-    assert_eq!(peers[0].unread, 0);
+    let dup = peers.iter().find(|p| p.name == "dup").expect("dup listed");
+    assert_eq!(dup.unread, 0);
     let entries = log_entries(&mut server, &mut rx, 1, Some("dup"));
     assert_eq!(states(&entries), [PeerMsgState::Delivered]);
-    let (_, _, status) = send(&mut server, &mut rx, 1, send_msg("other", "dup", "", "x"));
+    // A send's unread count leaves it out too: only the new message.
+    let (next, _, status) = send(&mut server, &mut rx, 1, send_msg("dup", "a", "", "x"));
     assert!(matches!(status, PeerDelivery::Queued { unread: 1, .. }));
+    let next_file: Vec<String> = files_in(&new_dir)
+        .into_iter()
+        .filter(|f| *f != queued[0])
+        .collect();
+    assert_eq!(next_file.len(), 1);
 
     // Not handed out again, and the leftover is cleaned up.
     request(&mut server, 1, recv_msg("dup", false, None));
     let (messages, remaining, reason) = expect_messages(reply(&mut rx));
-    assert!(messages.is_empty());
-    assert_eq!((remaining, reason), (0, PeerRecvReason::Empty));
+    let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, [next.as_str()]);
+    assert_eq!((remaining, reason), (0, PeerRecvReason::Messages));
     assert!(files_in(&new_dir).is_empty());
-    assert_eq!(files_in(&tmp.path().join("dup").join("seen")), queued);
+    let mut seen = queued.clone();
+    seen.extend(next_file);
+    seen.sort();
+    assert_eq!(files_in(&tmp.path().join("dup").join("seen")), seen);
 
     // Behind a fresh message, the leftover is neither delivered nor
     // counted in `remaining`.

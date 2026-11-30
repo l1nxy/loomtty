@@ -98,6 +98,7 @@ impl Server {
                     running: true,
                     pane_count: sess.panes.len(),
                     client_count,
+                    ephemeral: false,
                 }
             })
             .collect();
@@ -140,6 +141,7 @@ impl Server {
                             running: false,
                             pane_count: 0,
                             client_count: 0,
+                            ephemeral: false,
                         });
                     }
                 }

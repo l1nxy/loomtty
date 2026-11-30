@@ -36,8 +36,8 @@ pub use full_sync::{
     frame_prepared_pane_sync, full_pane_sync_to_borrowed,
 };
 pub use handshake::{
-    ClientHello, MIN_PEER_VERSION, SERVER_HELLO_LEN, VersionCompat, WIRE_PROTOCOL_VERSION,
-    build_client_hello, pack_version, read_client_hello, read_server_hello,
+    ClientHello, MIN_PEER_VERSION, MIN_RUN_VERSION, SERVER_HELLO_LEN, VersionCompat,
+    WIRE_PROTOCOL_VERSION, build_client_hello, pack_version, read_client_hello, read_server_hello,
     read_server_hello_version, unpack_version, write_client_hello, write_server_hello,
 };
 pub use state_machine::{

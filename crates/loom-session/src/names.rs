@@ -112,13 +112,18 @@ fn validate_characters(name: &str, kind: &str) -> Result<(), String> {
 /// Reject Windows reserved device names. Callers have already limited the
 /// name to `[a-z0-9-]`, so no extension or case variant can slip past.
 fn validate_not_reserved(name: &str) -> Result<(), String> {
-    let reserved = matches!(name, "con" | "prn" | "aux" | "nul")
-        || ((name.starts_with("com") || name.starts_with("lpt"))
-            && name.len() == 4
-            && name.as_bytes()[3].is_ascii_digit());
-    (!reserved)
+    (!is_windows_reserved(name))
         .then_some(())
         .ok_or_else(|| format!("peer name {name:?} is reserved on Windows"))
+}
+
+/// Whether a lowercase, extension-free name is a Windows reserved device
+/// name (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`).
+pub(crate) fn is_windows_reserved(name: &str) -> bool {
+    matches!(name, "con" | "prn" | "aux" | "nul")
+        || ((name.starts_with("com") || name.starts_with("lpt"))
+            && name.len() == 4
+            && name.as_bytes()[3].is_ascii_digit())
 }
 
 #[cfg(test)]

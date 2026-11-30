@@ -16,7 +16,7 @@ export interface Fixture<T> { name: string; hex: string; value: T; }
 export const WIRE_PROTOCOL_VERSION = 1;
 export const SERVER_HELLO_LEN = 8;
 /** Packed semver (major<<24 | minor<<16 | patch) of loom-protocol at codegen time. */
-export const LOOM_PKG_VERSION = 0x00030000;
+export const LOOM_PKG_VERSION = 0x00040000;
 
 export interface HelloFixture {
   name: string;
@@ -31,9 +31,9 @@ export interface HelloFixture {
 }
 
 export const HELLO_FIXTURES: HelloFixture[] = [
-  { name: "main", hex: "4c4f4f4d000003000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
-  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000300014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
-  { name: "fresh-fox-12", hex: "4c4f4f4d00000300010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
+  { name: "main", hex: "4c4f4f4d000004000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
+  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000400014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
+  { name: "fresh-fox-12", hex: "4c4f4f4d00000400010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
 ];
 
 export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
@@ -51,6 +51,18 @@ export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
   { name: "PeerRecv (wait + timeout)", hex: "81a8506565725265637693a46d61696ec3ce000927c0", value: { tag: "PeerRecv", name: "main", wait: true, timeoutMs: 600000n } },
   { name: "PeerList (unit)", hex: "a8506565724c697374", value: { tag: "PeerList" } },
   { name: "PeerLog (all mailboxes)", hex: "81a7506565724c6f6792c014", value: { tag: "PeerLog", name: null, limit: 20 } },
+  { name: "RunStart (argv, env tuples, tree)", hex: "81a852756e5374617274929693a5636172676fa474657374a9612062202620e29c93b06372617465732f6c6f6f6d2d7465726d9192b0434152474f5f5441524745545f444952a92f622f746172676574a0ce0036ee8093ac2f7372632f70726f6a656374b82f6275696c64732f70726f6a6563742f666561742d72756ed92830313233343536373839616263646566303132333435363738396162636465663031323334353637c3", value: { tag: "RunStart", spec: {
+              argv: ["cargo", "test", "a b & ✓"],
+              cwd: "crates/loom-term",
+              env: [["CARGO_TARGET_DIR", "/b/target"]],
+              session: "",
+              timeoutMs: 3600000n,
+              tree: { repo: "/src/project", dir: "/builds/project/feat-run", commit: "0123456789abcdef0123456789abcdef01234567" },
+            }, wait: true } },
+  { name: "RunQuery (recent)", hex: "81a852756e517565727992c014", value: { tag: "RunQuery", id: null, limit: 20 } },
+  { name: "RunLogRead (tail)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a45461696c92ccc8ce00080000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Tail", lines: 200, maxBytes: 524288 } } },
+  { name: "RunLogRead (bytes)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a5427974657392cd1000ce00010000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Bytes", offset: 4096n, maxBytes: 65536 } } },
+  { name: "RunStop", hex: "81a752756e53746f7091ac6b3366396132623863316430", value: { tag: "RunStop", id: "k3f9a2b8c1d0" } },
 ];
 
 export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
@@ -60,9 +72,9 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
   { name: "Error (string)", hex: "81a54572726f7291a4626f6f6d", value: { tag: "Error", message: "boom" } },
   { name: "Pong u64", hex: "81a4506f6e6792032a", value: { tag: "Pong", seq: 3n, clientTimeUs: 42n } },
   { name: "PaneCreated nested ints", hex: "81ab50616e65437265617465649401005018", value: { tag: "PaneCreated", paneId: 1n, columnIdx: 0n, cols: 80, rows: 24 } },
-  { name: "SessionList nested struct", hex: "81ab53657373696f6e4c697374919294a46d61696ec3030194a57361766564c20000", value: { tag: "SessionList", sessions: [
-              { name: "main", running: true, paneCount: 3n, clientCount: 1n },
-              { name: "saved", running: false, paneCount: 0n, clientCount: 0n },
+  { name: "SessionList nested struct", hex: "81ab53657373696f6e4c697374919295a46d61696ec30301c295a57361766564c20000c2", value: { tag: "SessionList", sessions: [
+              { name: "main", running: true, paneCount: 3n, clientCount: 1n, ephemeral: false },
+              { name: "saved", running: false, paneCount: 0n, clientCount: 0n, ephemeral: false },
             ] } },
   { name: "BounceEdge nested unit-enum", hex: "81aa426f756e63654564676591a44c656674", value: { tag: "BounceEdge", direction: { tag: "Left" } } },
   { name: "StateSync layout tree", hex: "81a9537461746553796e63929291929194919201ca3f80000000cb3ff0000000000000c00000920102", value: { tag: "StateSync", layout: {
@@ -100,4 +112,37 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
               { id: "k3f9a2-x81mqd", thread: "k3f9a2", from: "main", to: "reviewer", subject: "please review", sentMs: 1764492012345n, deliveredMs: 1764492012400n, state: { tag: "Read" }, path: "/state/loom/mail/reviewer/seen/1764492012345-k3f9a2-x81mqd.md" },
               { id: "k3f9a2-p0q1r2", thread: "k3f9a2", from: "reviewer", to: "main", subject: "re: please review", sentMs: 1764492099000n, deliveredMs: null, state: { tag: "Queued" }, path: "/state/loom/mail/main/new/1764492099000-k3f9a2-p0q1r2.md" },
             ] } },
+  { name: "RunStarted", hex: "81aa52756e5374617274656491ac6b3366396132623863316430", value: { tag: "RunStarted", id: "k3f9a2b8c1d0" } },
+  { name: "RunFinished (exited, changed files)", hex: "81ab52756e46696e6973686564929dac6b3366396132623863316430a846696e6973686564a645786974656400b7636172676f2074657374202d70206c6f6f6d2d7465726db82f6275696c64732f70726f6a6563742f666561742d72756ea46a6f6273cf0000019ad3eb6b39cda474cdc822cd04d2c2a091ad204d20436172676f2e6c6f636b", value: { tag: "RunFinished", info: {
+              id: "k3f9a2b8c1d0",
+              state: { tag: "Finished" },
+              reason: { tag: "Exited" },
+              exitCode: 0,
+              command: "cargo test -p loom-term",
+              cwd: "/builds/project/feat-run",
+              session: "jobs",
+              startedMs: 1764492012345n,
+              durationMs: 42100n,
+              outputBytes: 51234n,
+              outputLines: 1234n,
+              truncated: false,
+              message: "",
+            }, changedFiles: [" M Cargo.lock"] } },
+  { name: "RunList (running, no reason)", hex: "81a752756e4c69737491919dac703071317232733374347535a752756e6e696e67c0c0a46d616b65a42f737263a46a6f6273cf0000019ad3ecbdb8c00000c2a0", value: { tag: "RunList", runs: [{
+              id: "p0q1r2s3t4u5",
+              state: { tag: "Running" },
+              reason: null,
+              exitCode: null,
+              command: "make",
+              cwd: "/src",
+              session: "jobs",
+              startedMs: 1764492099000n,
+              durationMs: null,
+              outputBytes: 0n,
+              outputLines: 0n,
+              truncated: false,
+              message: "",
+            }] } },
+  { name: "RunLogChunk", hex: "81ab52756e4c6f674368756e6b96ac6b3366396132623863316430cd0400cd040cac74657374206f6b20e29c930ac3c2", value: { tag: "RunLogChunk", id: "k3f9a2b8c1d0", offset: 1024n, nextOffset: 1036n, data: "test ok ✓\n", eof: true, running: false } },
+  { name: "RunStopReply", hex: "81ac52756e53746f705265706c7992ac6b3366396132623863316430c2", value: { tag: "RunStopReply", id: "k3f9a2b8c1d0", stopped: false } },
 ];

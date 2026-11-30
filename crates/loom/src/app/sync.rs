@@ -592,7 +592,12 @@ impl App {
                     | ServerEvent::Control(ServerMessage::PeerSendResult { .. })
                     | ServerEvent::Control(ServerMessage::PeerMessages { .. })
                     | ServerEvent::Control(ServerMessage::PeerListReply { .. })
-                    | ServerEvent::Control(ServerMessage::PeerLogReply { .. }) => {
+                    | ServerEvent::Control(ServerMessage::PeerLogReply { .. })
+                    | ServerEvent::Control(ServerMessage::RunStarted { .. })
+                    | ServerEvent::Control(ServerMessage::RunFinished { .. })
+                    | ServerEvent::Control(ServerMessage::RunList { .. })
+                    | ServerEvent::Control(ServerMessage::RunLogChunk { .. })
+                    | ServerEvent::Control(ServerMessage::RunStopReply { .. }) => {
                         // Control-channel-only replies (sent to `__control__`
                         // clients in response to `loomtty msg …`). The GUI
                         // client should never receive these; if it does
@@ -1292,12 +1297,14 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
             SessionInfo {
                 name: "beta".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
         ];
         let (local_slot, _ev, _local_cmd_rx) =
@@ -1320,12 +1327,14 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
             SessionInfo {
                 name: "alpha".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
         ];
 
@@ -1350,18 +1359,21 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
             SessionInfo {
                 name: "beta".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
             SessionInfo {
                 name: "gamma".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             },
         ];
         let (local_slot, _ev, local_cmd_rx) =
@@ -1682,6 +1694,7 @@ mod tests {
                     running: true,
                     pane_count: 1,
                     client_count: 1,
+                    ephemeral: false,
                 }],
             }))
             .unwrap();
@@ -1817,6 +1830,7 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: false,
             }],
         );
 
@@ -1828,6 +1842,7 @@ mod tests {
                     running: true,
                     pane_count: 2,
                     client_count: 1,
+                    ephemeral: false,
                 }],
             }))
             .unwrap();

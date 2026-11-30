@@ -215,6 +215,26 @@ fn mail_dir_from(state_override: Option<PathBuf>, root: impl FnOnce() -> PathBuf
     }
 }
 
+/// Directory of the `loomtty run` records (`<runs_dir>/<id>.txt` and
+/// `<id>.json`).
+///
+/// Normally `runs/` next to the default `sessions/` and `mail/`
+/// directories. When the state directory is overridden (`LOOM_STATE_DIR`,
+/// or `LOOM_TEST_STATE_DIR` in debug builds) it is `runs/` inside that
+/// directory, so an isolated server never shares run records with the
+/// user's.
+pub fn runs_dir() -> PathBuf {
+    runs_dir_from(state_dir_override(), default_state_root)
+}
+
+/// Pure helper behind [`runs_dir`].
+fn runs_dir_from(state_override: Option<PathBuf>, root: impl FnOnce() -> PathBuf) -> PathBuf {
+    match state_override {
+        Some(dir) => dir.join("runs"),
+        None => root().join("runs"),
+    }
+}
+
 /// Explicit state directory from the environment, if any.
 fn state_dir_override() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("LOOM_STATE_DIR").filter(|p| !p.is_empty()) {
@@ -229,8 +249,8 @@ fn state_dir_override() -> Option<PathBuf> {
     None
 }
 
-/// `<platform state dir>/loom`: parent of the default `sessions/` and
-/// `mail/` directories.
+/// `<platform state dir>/loom`: parent of the default `sessions/`,
+/// `mail/` and `runs/` directories.
 fn default_state_root() -> PathBuf {
     if let Some(sd) = dirs::state_dir() {
         return sd.join("loom");
@@ -306,21 +326,36 @@ mod tests {
     }
 
     #[test]
-    fn mail_dir_is_sibling_of_sessions_or_inside_override() {
+    fn runs_dir_from_uses_override_or_root() {
+        let over = PathBuf::from("isolated-state");
+        assert_eq!(
+            runs_dir_from(Some(over.clone()), || panic!("root must not be consulted")),
+            over.join("runs")
+        );
+        let root = PathBuf::from("state-root").join("loom");
+        assert_eq!(runs_dir_from(None, || root.clone()), root.join("runs"));
+    }
+
+    #[test]
+    fn mail_and_runs_dirs_are_siblings_of_sessions_or_inside_override() {
         // Only this test touches LOOM_STATE_DIR in this crate.
         let had_test_override = std::env::var_os("LOOM_TEST_STATE_DIR").is_some();
         if std::env::var_os("LOOM_STATE_DIR").is_none() && !had_test_override {
             let sessions = state_dir();
             let mail = mail_dir();
+            let runs = runs_dir();
             assert_eq!(sessions.file_name(), Some(OsStr::new("sessions")));
             assert_eq!(mail.file_name(), Some(OsStr::new("mail")));
+            assert_eq!(runs.file_name(), Some(OsStr::new("runs")));
             assert_eq!(mail.parent(), sessions.parent());
+            assert_eq!(runs.parent(), sessions.parent());
         }
 
         let dir = std::env::temp_dir().join("loom-state-override-test");
         unsafe { std::env::set_var("LOOM_STATE_DIR", &dir) };
         assert_eq!(state_dir(), dir);
         assert_eq!(mail_dir(), dir.join("mail"));
+        assert_eq!(runs_dir(), dir.join("runs"));
         unsafe { std::env::remove_var("LOOM_STATE_DIR") };
     }
 }

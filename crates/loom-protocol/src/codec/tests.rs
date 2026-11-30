@@ -992,6 +992,171 @@ fn pack_version_orders_numerically() {
     );
 }
 
+#[test]
+fn min_run_version_is_0_4_0_and_this_build_meets_it() {
+    assert_eq!(MIN_RUN_VERSION, pack_version(0, 4, 0));
+    assert!(pack_version(0, 3, 65535) < MIN_RUN_VERSION);
+    assert!(
+        parse_pkg_version() >= MIN_RUN_VERSION,
+        "this build must speak the run protocol"
+    );
+}
+
+/// `SessionInfo` as encoded before the `ephemeral` field was appended.
+#[derive(serde::Serialize)]
+struct SessionInfoV0 {
+    name: String,
+    running: bool,
+    pane_count: usize,
+    client_count: usize,
+}
+
+#[test]
+fn session_info_without_ephemeral_still_decodes() {
+    let old = SessionInfoV0 {
+        name: "main".to_string(),
+        running: true,
+        pane_count: 3,
+        client_count: 2,
+    };
+    let bytes = rmp_serde::to_vec(&old).unwrap();
+    let back: SessionInfo = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(back.name, "main");
+    assert!(back.running);
+    assert_eq!(back.pane_count, 3);
+    assert_eq!(back.client_count, 2);
+    assert!(!back.ephemeral);
+
+    // A whole old `SessionList` reply decodes too.
+    #[derive(serde::Serialize)]
+    enum OldServerMessage {
+        SessionList { sessions: Vec<SessionInfoV0> },
+    }
+    let bytes = rmp_serde::to_vec(&OldServerMessage::SessionList {
+        sessions: vec![old],
+    })
+    .unwrap();
+    match rmp_serde::from_slice::<ServerMessage>(&bytes).unwrap() {
+        ServerMessage::SessionList { sessions } => {
+            assert_eq!(sessions.len(), 1);
+            assert!(!sessions[0].ephemeral);
+        }
+        other => panic!("expected SessionList, got {other:?}"),
+    }
+
+    // And the new field survives a round trip.
+    let new = SessionInfo {
+        ephemeral: true,
+        ..sample_session_info()
+    };
+    let back: SessionInfo = rmp_serde::from_slice(&rmp_serde::to_vec(&new).unwrap()).unwrap();
+    assert!(back.ephemeral);
+}
+
+fn sample_run_info() -> RunInfo {
+    RunInfo {
+        id: "k3f9a2b8c1d0".to_string(),
+        state: RunState::Finished,
+        reason: Some(RunEnd::Exited),
+        exit_code: Some(101),
+        command: "cargo test -p \"loom term\" -- 中文 &".to_string(),
+        cwd: r"D:\builds\loomtty\feat-run".to_string(),
+        session: "jobs".to_string(),
+        started_ms: 1_764_492_012_345,
+        duration_ms: Some(42_100),
+        output_bytes: 123_456,
+        output_lines: 1234,
+        truncated: false,
+        message: String::new(),
+    }
+}
+
+fn sample_run_spec() -> RunSpec {
+    RunSpec {
+        argv: vec![
+            "cargo".to_string(),
+            "test".to_string(),
+            "a b".to_string(),
+            "\"quoted\" & 中文".to_string(),
+        ],
+        cwd: Some("crates/loom-term".to_string()),
+        env: vec![
+            ("CARGO_TARGET_DIR".to_string(), "/b/target".to_string()),
+            ("EMPTY".to_string(), String::new()),
+        ],
+        session: String::new(),
+        timeout_ms: Some(3_600_000),
+        tree: Some(RunTree {
+            repo: "G:/code/project".to_string(),
+            dir: "D:/builds/project/feat-run".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        }),
+    }
+}
+
+#[test]
+fn run_types_survive_msgpack_roundtrip() {
+    let spec = sample_run_spec();
+    let back: RunSpec = rmp_serde::from_slice(&rmp_serde::to_vec(&spec).unwrap()).unwrap();
+    assert_eq!(back, spec);
+
+    let info = sample_run_info();
+    let back: RunInfo = rmp_serde::from_slice(&rmp_serde::to_vec(&info).unwrap()).unwrap();
+    assert_eq!(back, info);
+
+    for state in [
+        RunState::Preparing,
+        RunState::Running,
+        RunState::Draining,
+        RunState::Finishing,
+        RunState::Finished,
+    ] {
+        let back: RunState = rmp_serde::from_slice(&rmp_serde::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(back, state);
+    }
+    for end in [
+        RunEnd::Exited,
+        RunEnd::TimedOut,
+        RunEnd::Stopped,
+        RunEnd::PaneClosed,
+        RunEnd::StartFailed,
+        RunEnd::TreeFailed,
+        RunEnd::ServerRestarted,
+    ] {
+        let back: RunEnd = rmp_serde::from_slice(&rmp_serde::to_vec(&end).unwrap()).unwrap();
+        assert_eq!(back, end);
+    }
+    for range in [
+        RunLogRange::Bytes {
+            offset: u64::MAX,
+            max_bytes: 512 * 1024,
+        },
+        RunLogRange::Tail {
+            lines: 200,
+            max_bytes: u32::MAX,
+        },
+    ] {
+        let back: RunLogRange = rmp_serde::from_slice(&rmp_serde::to_vec(&range).unwrap()).unwrap();
+        assert_eq!(back, range);
+    }
+}
+
+#[test]
+fn run_enums_encode_variants_by_name() {
+    // The web client and older peers match on variant names, never on
+    // indices: appending variants must not shift existing ones.
+    let bytes = rmp_serde::to_vec(&RunEnd::ServerRestarted).unwrap();
+    assert!(
+        bytes.windows(15).any(|w| w == b"ServerRestarted"),
+        "unit variant encoded by name"
+    );
+    let bytes = rmp_serde::to_vec(&ClientMessage::RunStop {
+        id: "k3f9a2b8c1d0".to_string(),
+    })
+    .unwrap();
+    assert!(bytes.windows(7).any(|w| w == b"RunStop"));
+}
+
 #[tokio::test]
 async fn read_server_hello_version_returns_raw_version() {
     let mut buf = Vec::new();
@@ -1042,6 +1207,7 @@ fn sample_session_info() -> SessionInfo {
         running: true,
         pane_count: 3,
         client_count: 2,
+        ephemeral: false,
     }
 }
 
@@ -1225,6 +1391,53 @@ async fn frame_roundtrip_server_message_variants() {
                 path: "/m/reviewer/new/0000000000001-k3f9a2-x81mqd.md".to_string(),
             }],
         },
+        ServerMessage::RunStarted {
+            id: "k3f9a2b8c1d0".to_string(),
+        },
+        ServerMessage::RunFinished {
+            info: sample_run_info(),
+            changed_files: vec![" M src/lib.rs".to_string(), "?? new file.txt".to_string()],
+        },
+        ServerMessage::RunFinished {
+            info: RunInfo {
+                id: String::new(),
+                state: RunState::Finished,
+                reason: Some(RunEnd::StartFailed),
+                exit_code: None,
+                duration_ms: Some(0),
+                output_bytes: 0,
+                output_lines: 0,
+                message: "program not found: carg".to_string(),
+                ..sample_run_info()
+            },
+            changed_files: vec![],
+        },
+        ServerMessage::RunList {
+            runs: vec![
+                sample_run_info(),
+                RunInfo {
+                    state: RunState::Running,
+                    reason: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    truncated: true,
+                    ..sample_run_info()
+                },
+            ],
+        },
+        ServerMessage::RunList { runs: vec![] },
+        ServerMessage::RunLogChunk {
+            id: "k3f9a2b8c1d0".to_string(),
+            offset: 1024,
+            next_offset: 1040,
+            data: "test ok ✓ 中文\r\n".to_string(),
+            eof: true,
+            running: false,
+        },
+        ServerMessage::RunStopReply {
+            id: "k3f9a2b8c1d0".to_string(),
+            stopped: true,
+        },
     ];
 
     for msg in cases {
@@ -1377,6 +1590,46 @@ async fn frame_roundtrip_client_message_variants() {
         ClientMessage::PeerLog {
             name: None,
             limit: 0,
+        },
+        ClientMessage::RunStart {
+            spec: sample_run_spec(),
+            wait: true,
+        },
+        ClientMessage::RunStart {
+            spec: RunSpec {
+                argv: vec!["ls".to_string()],
+                cwd: None,
+                env: vec![],
+                session: "main".to_string(),
+                timeout_ms: None,
+                tree: None,
+            },
+            wait: false,
+        },
+        ClientMessage::RunQuery {
+            id: Some("k3f9a2b8c1d0".to_string()),
+            limit: 1,
+        },
+        ClientMessage::RunQuery {
+            id: None,
+            limit: 20,
+        },
+        ClientMessage::RunLogRead {
+            id: "k3f9a2b8c1d0".to_string(),
+            range: RunLogRange::Tail {
+                lines: 200,
+                max_bytes: 512 * 1024,
+            },
+        },
+        ClientMessage::RunLogRead {
+            id: "k3f9a2b8c1d0".to_string(),
+            range: RunLogRange::Bytes {
+                offset: 4096,
+                max_bytes: 65536,
+            },
+        },
+        ClientMessage::RunStop {
+            id: "k3f9a2b8c1d0".to_string(),
         },
     ];
 

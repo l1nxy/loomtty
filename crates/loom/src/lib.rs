@@ -524,14 +524,7 @@ mod tests {
         port: u16,
         ssh_port: u16,
     ) -> loom_config::schema::RemoteHostConfig {
-        loom_config::schema::RemoteHostConfig {
-            name: name.into(),
-            host: host.into(),
-            port,
-            ssh_port,
-            transport: None,
-            udp_host: String::new(),
-        }
+        loom_config::schema::RemoteHostConfig::new(name, host, port, ssh_port)
     }
 
     #[test]

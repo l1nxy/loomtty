@@ -74,7 +74,11 @@ export type ClientMessage =
   | { tag: "PeerSend"; to: string; from: string; subject: string; body: string; replyTo: (string | null) }
   | { tag: "PeerRecv"; name: string; wait: boolean; timeoutMs: (bigint | null) }
   | { tag: "PeerList" }
-  | { tag: "PeerLog"; name: (string | null); limit: number };
+  | { tag: "PeerLog"; name: (string | null); limit: number }
+  | { tag: "RunStart"; spec: RunSpec; wait: boolean }
+  | { tag: "RunQuery"; id: (string | null); limit: number }
+  | { tag: "RunLogRead"; id: string; range: RunLogRange }
+  | { tag: "RunStop"; id: string };
 
 export interface ColumnState {
   tiles: (TileState)[];
@@ -159,6 +163,57 @@ export interface PromptMarkInfo {
   durationMs: (bigint | null);
 }
 
+export type RunEnd =
+  | { tag: "Exited" }
+  | { tag: "TimedOut" }
+  | { tag: "Stopped" }
+  | { tag: "PaneClosed" }
+  | { tag: "StartFailed" }
+  | { tag: "TreeFailed" }
+  | { tag: "ServerRestarted" };
+
+export interface RunInfo {
+  id: string;
+  state: RunState;
+  reason: (RunEnd | null);
+  exitCode: (number | null);
+  command: string;
+  cwd: string;
+  session: string;
+  startedMs: bigint;
+  durationMs: (bigint | null);
+  outputBytes: bigint;
+  outputLines: bigint;
+  truncated: boolean;
+  message: string;
+}
+
+export type RunLogRange =
+  | { tag: "Bytes"; offset: bigint; maxBytes: number }
+  | { tag: "Tail"; lines: number; maxBytes: number };
+
+export interface RunSpec {
+  argv: (string)[];
+  cwd: (string | null);
+  env: ([string, string])[];
+  session: string;
+  timeoutMs: (bigint | null);
+  tree: (RunTree | null);
+}
+
+export type RunState =
+  | { tag: "Preparing" }
+  | { tag: "Running" }
+  | { tag: "Draining" }
+  | { tag: "Finishing" }
+  | { tag: "Finished" };
+
+export interface RunTree {
+  repo: string;
+  dir: string;
+  commit: string;
+}
+
 export type ServerMessage =
   | { tag: "StateSync"; layout: LayoutState; paneIds: (bigint)[] }
   | { tag: "LayoutUpdate"; layout: LayoutState }
@@ -192,7 +247,12 @@ export type ServerMessage =
   | { tag: "PeerSendResult"; id: string; thread: string; status: PeerDelivery }
   | { tag: "PeerMessages"; messages: (PeerMessage)[]; remaining: number; reason: PeerRecvReason }
   | { tag: "PeerListReply"; host: string; peers: (PeerInfo)[] }
-  | { tag: "PeerLogReply"; entries: (PeerLogEntry)[] };
+  | { tag: "PeerLogReply"; entries: (PeerLogEntry)[] }
+  | { tag: "RunStarted"; id: string }
+  | { tag: "RunFinished"; info: RunInfo; changedFiles: (string)[] }
+  | { tag: "RunList"; runs: (RunInfo)[] }
+  | { tag: "RunLogChunk"; id: string; offset: bigint; nextOffset: bigint; data: string; eof: boolean; running: boolean }
+  | { tag: "RunStopReply"; id: string; stopped: boolean };
 
 export interface SessionDetailInfo {
   name: string;
@@ -208,6 +268,7 @@ export interface SessionInfo {
   running: boolean;
   paneCount: bigint;
   clientCount: bigint;
+  ephemeral: boolean;
 }
 
 export interface TemplateInfo {

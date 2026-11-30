@@ -2646,7 +2646,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "loom-anim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
 ]
@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "loom-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2682,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "loom-gpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blade-graphics",
@@ -2704,14 +2704,14 @@ dependencies = [
 
 [[package]]
 name = "loom-input"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "loom-integration-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "loom-app",
  "loom-config",
@@ -2724,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "loom-kcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -2737,14 +2737,14 @@ dependencies = [
 
 [[package]]
 name = "loom-layout"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "loom-motion"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "log",
  "loom-anim",
@@ -2752,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "loom-plugin"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "loom-procinfo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "log",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "loom-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "loom-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "loom-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "log",
@@ -2832,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "loom-term"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2847,12 +2847,13 @@ dependencies = [
  "percent-encoding",
  "portable-pty",
  "twox-hash",
+ "windows-sys 0.59.0",
  "winnow 0.7.15",
 ]
 
 [[package]]
 name = "loom-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "log",
@@ -2866,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "loomtty"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2911,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "loomtty-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",

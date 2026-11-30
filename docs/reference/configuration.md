@@ -31,6 +31,7 @@ friendly introduction see [Configuration](/guide/configuration).
 | [`[prediction]`](#prediction) | Mosh-style predictive echo |
 | [`[web]`](#web) | Browser gateway |
 | [`[peer]`](#peer) | Name of this machine for `loomtty peer` |
+| [`[run]`](#run) | Session and log retention for `loomtty run` |
 | [`[keys]`](#keys) | Leader and keybindings |
 | [`[theme]`](#theme) | Colors and presets |
 
@@ -240,6 +241,35 @@ Each entry in `hosts` is:
 | `ssh_port` | int | `22` | SSH port for the tunnel. |
 | `transport` | string | — | Optional per-host override of `[remote] transport`. |
 | `udp_host` | string | `""` | Optional address to send UDP to when the SSH host name is not reachable over UDP (jump hosts, `ProxyCommand`). Empty = the host `ssh` connects to. |
+| `repos` | table | `{}` | `loomtty run --tree` targets on this host, one `[remote.hosts.repos.<name>]` table per repository (see below). |
+
+Each `[remote.hosts.repos.<name>]` table describes where `loomtty run --tree`
+delivers the repository `<name>` (by default the directory name of the local
+repository root) on that host. Paths are on the remote host.
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `repo` | string | — | Any clone of the project on the host. The working tree is pushed into it; build directories are its linked worktrees. |
+| `builds` | string | — | Parent directory of the build directories, one per tree name. |
+| `env` | table | `{}` | Extra environment variables for runs in this repository, applied before `--env` from the command line. |
+
+`repo` and `builds` must be non-empty, must not start with `-`, and must not
+contain a newline, NUL or single quote.
+
+```toml
+[[remote.hosts]]
+name = "build"
+host = "build.example.com"
+
+[remote.hosts.repos.myproject]
+repo = "C:/src/myproject"
+builds = "D:/builds/myproject"
+env = { CARGO_TARGET_DIR = "D:/builds/myproject/target" }
+```
+
+A shared `CARGO_TARGET_DIR` like the one above is only safe for build tools
+that lock their cache themselves (Cargo does): runs with different tree names
+enter it at the same time.
 
 ### `[remote.kcp]`
 
@@ -339,6 +369,21 @@ host = "laptop"
 `loomtty-server` reads `host` when it starts: restart it after changing the
 value. (The `loomtty peer` command reads it on every call, so until the
 restart the two disagree about which senders are local.)
+
+## `[run]`
+
+Server-side settings for commands started with `loomtty run`.
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `session` | string | `"jobs"` | Session the run panes open in when the caller names none. Same rule as session names. It is a temporary session: never saved or restored, and skipped when a client picks a session to attach to automatically (`loomtty attach jobs` opens it). |
+| `keep_days` | int | `7` | Days to keep the logs and records of finished runs. Min `1`. |
+
+```toml
+[run]
+session = "jobs"
+keep_days = 7
+```
 
 ## `[keys]`
 

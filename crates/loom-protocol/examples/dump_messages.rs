@@ -37,7 +37,7 @@ fn main() {
     let mut tracer = Tracer::new(TracerConfig::default());
     // The top-level message enums pull in every nested struct they
     // reference. Nested enums (`BounceDirection`, `ImageDisplayMode`,
-    // the `Peer*` state enums) appear inside variants but
+    // the `Peer*` and `Run*` enums) appear inside variants but
     // `trace_simple_type<ServerMessage>` only discovers them one
     // variant at a time, so explicitly trace them to satisfy
     // `Tracer::registry()`'s completeness check.
@@ -62,6 +62,13 @@ fn main() {
     tracer
         .trace_simple_type::<PeerMsgState>()
         .expect("trace PeerMsgState");
+    tracer
+        .trace_simple_type::<RunState>()
+        .expect("trace RunState");
+    tracer.trace_simple_type::<RunEnd>().expect("trace RunEnd");
+    tracer
+        .trace_simple_type::<RunLogRange>()
+        .expect("trace RunLogRange");
     let registry = tracer.registry().expect("registry complete");
 
     let payload = match which.as_str() {
@@ -552,6 +559,69 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
             },
             r#"{ tag: "PeerLog", name: null, limit: 20 }"#,
         ),
+        (
+            "RunStart (argv, env tuples, tree)",
+            ClientMessage::RunStart {
+                spec: RunSpec {
+                    argv: vec!["cargo".into(), "test".into(), "a b & ✓".into()],
+                    cwd: Some("crates/loom-term".into()),
+                    env: vec![("CARGO_TARGET_DIR".into(), "/b/target".into())],
+                    session: String::new(),
+                    timeout_ms: Some(3_600_000),
+                    tree: Some(RunTree {
+                        repo: "/src/project".into(),
+                        dir: "/builds/project/feat-run".into(),
+                        commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                    }),
+                },
+                wait: true,
+            },
+            r#"{ tag: "RunStart", spec: {
+              argv: ["cargo", "test", "a b & ✓"],
+              cwd: "crates/loom-term",
+              env: [["CARGO_TARGET_DIR", "/b/target"]],
+              session: "",
+              timeoutMs: 3600000n,
+              tree: { repo: "/src/project", dir: "/builds/project/feat-run", commit: "0123456789abcdef0123456789abcdef01234567" },
+            }, wait: true }"#,
+        ),
+        (
+            "RunQuery (recent)",
+            ClientMessage::RunQuery {
+                id: None,
+                limit: 20,
+            },
+            r#"{ tag: "RunQuery", id: null, limit: 20 }"#,
+        ),
+        (
+            "RunLogRead (tail)",
+            ClientMessage::RunLogRead {
+                id: "k3f9a2b8c1d0".into(),
+                range: RunLogRange::Tail {
+                    lines: 200,
+                    max_bytes: 524_288,
+                },
+            },
+            r#"{ tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Tail", lines: 200, maxBytes: 524288 } }"#,
+        ),
+        (
+            "RunLogRead (bytes)",
+            ClientMessage::RunLogRead {
+                id: "k3f9a2b8c1d0".into(),
+                range: RunLogRange::Bytes {
+                    offset: 4096,
+                    max_bytes: 65_536,
+                },
+            },
+            r#"{ tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Bytes", offset: 4096n, maxBytes: 65536 } }"#,
+        ),
+        (
+            "RunStop",
+            ClientMessage::RunStop {
+                id: "k3f9a2b8c1d0".into(),
+            },
+            r#"{ tag: "RunStop", id: "k3f9a2b8c1d0" }"#,
+        ),
     ];
 
     cases
@@ -615,18 +685,20 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
                         running: true,
                         pane_count: 3,
                         client_count: 1,
+                        ephemeral: false,
                     },
                     SessionInfo {
                         name: "saved".into(),
                         running: false,
                         pane_count: 0,
                         client_count: 0,
+                        ephemeral: false,
                     },
                 ],
             },
             r#"{ tag: "SessionList", sessions: [
-              { name: "main", running: true, paneCount: 3n, clientCount: 1n },
-              { name: "saved", running: false, paneCount: 0n, clientCount: 0n },
+              { name: "main", running: true, paneCount: 3n, clientCount: 1n, ephemeral: false },
+              { name: "saved", running: false, paneCount: 0n, clientCount: 0n, ephemeral: false },
             ] }"#,
         ),
         (
@@ -787,6 +859,104 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
               { id: "k3f9a2-x81mqd", thread: "k3f9a2", from: "main", to: "reviewer", subject: "please review", sentMs: 1764492012345n, deliveredMs: 1764492012400n, state: { tag: "Read" }, path: "/state/loom/mail/reviewer/seen/1764492012345-k3f9a2-x81mqd.md" },
               { id: "k3f9a2-p0q1r2", thread: "k3f9a2", from: "reviewer", to: "main", subject: "re: please review", sentMs: 1764492099000n, deliveredMs: null, state: { tag: "Queued" }, path: "/state/loom/mail/main/new/1764492099000-k3f9a2-p0q1r2.md" },
             ] }"#,
+        ),
+        (
+            "RunStarted",
+            ServerMessage::RunStarted {
+                id: "k3f9a2b8c1d0".into(),
+            },
+            r#"{ tag: "RunStarted", id: "k3f9a2b8c1d0" }"#,
+        ),
+        (
+            "RunFinished (exited, changed files)",
+            ServerMessage::RunFinished {
+                info: RunInfo {
+                    id: "k3f9a2b8c1d0".into(),
+                    state: RunState::Finished,
+                    reason: Some(RunEnd::Exited),
+                    exit_code: Some(0),
+                    command: "cargo test -p loom-term".into(),
+                    cwd: "/builds/project/feat-run".into(),
+                    session: "jobs".into(),
+                    started_ms: 1_764_492_012_345,
+                    duration_ms: Some(42_100),
+                    output_bytes: 51_234,
+                    output_lines: 1234,
+                    truncated: false,
+                    message: String::new(),
+                },
+                changed_files: vec![" M Cargo.lock".into()],
+            },
+            r#"{ tag: "RunFinished", info: {
+              id: "k3f9a2b8c1d0",
+              state: { tag: "Finished" },
+              reason: { tag: "Exited" },
+              exitCode: 0,
+              command: "cargo test -p loom-term",
+              cwd: "/builds/project/feat-run",
+              session: "jobs",
+              startedMs: 1764492012345n,
+              durationMs: 42100n,
+              outputBytes: 51234n,
+              outputLines: 1234n,
+              truncated: false,
+              message: "",
+            }, changedFiles: [" M Cargo.lock"] }"#,
+        ),
+        (
+            "RunList (running, no reason)",
+            ServerMessage::RunList {
+                runs: vec![RunInfo {
+                    id: "p0q1r2s3t4u5".into(),
+                    state: RunState::Running,
+                    reason: None,
+                    exit_code: None,
+                    command: "make".into(),
+                    cwd: "/src".into(),
+                    session: "jobs".into(),
+                    started_ms: 1_764_492_099_000,
+                    duration_ms: None,
+                    output_bytes: 0,
+                    output_lines: 0,
+                    truncated: false,
+                    message: String::new(),
+                }],
+            },
+            r#"{ tag: "RunList", runs: [{
+              id: "p0q1r2s3t4u5",
+              state: { tag: "Running" },
+              reason: null,
+              exitCode: null,
+              command: "make",
+              cwd: "/src",
+              session: "jobs",
+              startedMs: 1764492099000n,
+              durationMs: null,
+              outputBytes: 0n,
+              outputLines: 0n,
+              truncated: false,
+              message: "",
+            }] }"#,
+        ),
+        (
+            "RunLogChunk",
+            ServerMessage::RunLogChunk {
+                id: "k3f9a2b8c1d0".into(),
+                offset: 1024,
+                next_offset: 1036,
+                data: "test ok ✓\n".into(),
+                eof: true,
+                running: false,
+            },
+            r#"{ tag: "RunLogChunk", id: "k3f9a2b8c1d0", offset: 1024n, nextOffset: 1036n, data: "test ok ✓\n", eof: true, running: false }"#,
+        ),
+        (
+            "RunStopReply",
+            ServerMessage::RunStopReply {
+                id: "k3f9a2b8c1d0".into(),
+                stopped: false,
+            },
+            r#"{ tag: "RunStopReply", id: "k3f9a2b8c1d0", stopped: false }"#,
         ),
     ];
     cases

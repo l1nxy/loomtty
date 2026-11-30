@@ -4,6 +4,7 @@ mod ipc;
 mod layout;
 mod peer;
 mod restore;
+mod run;
 mod session_mgmt;
 mod template;
 
@@ -597,6 +598,14 @@ impl Server {
             | ClientMessage::PeerList
             | ClientMessage::PeerLog { .. } => {
                 self.handle_peer(msg, client_id, &mut responses);
+            }
+
+            // Runs (from `loomtty run` / `loomtty runs` control clients)
+            ClientMessage::RunStart { .. }
+            | ClientMessage::RunQuery { .. }
+            | ClientMessage::RunLogRead { .. }
+            | ClientMessage::RunStop { .. } => {
+                self.handle_run(msg, client_id, &mut responses);
             }
 
             // Templates

@@ -402,11 +402,19 @@ async fn run_host(
         if let Some(id) = lost
             && matches!(s[index], Slot::Started(_))
         {
-            let why = match &outcome {
-                HostOutcome::Failed { message, .. } => format!("lost the connection ({message})"),
-                _ => "the run finished but its output could not be read".to_string(),
-            };
-            print_recovery(&label, &host.address(&id), &why);
+            let address = host.address(&id);
+            match &outcome {
+                HostOutcome::Failed { message, .. } => print_recovery(
+                    &label,
+                    &address,
+                    &format!("lost the connection ({message})"),
+                ),
+                // The run has ended: there is nothing to stop.
+                _ => eprintln!(
+                    "[{label}] the run finished but its output could not be read. \
+                     To read it:\n  loomtty runs log {address}"
+                ),
+            }
         }
         s[index] = Slot::Done;
     }

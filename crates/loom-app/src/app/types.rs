@@ -354,6 +354,12 @@ pub struct GestureState {
     /// Fractional-line accumulator for discrete (LineDelta) wheel events, so
     /// hi-res / free-spin wheels that report |y| < 1.0 per event aren't dropped.
     pub scroll_lines_accum: f64,
+    /// Sub-row pixel remainder for pixel (PixelDelta) wheel events that are
+    /// turned into whole-row steps: wheel reports to a mouse-mode program,
+    /// arrow keys on the alternate screen, or scrollback with smooth scroll
+    /// off. Touchpads and scroll-smoothing tools send many small events per
+    /// gesture; only a full row of travel may produce a step.
+    pub scroll_pixels_accum: f64,
     pub row_active: bool,
     pub row_start: usize,
 }

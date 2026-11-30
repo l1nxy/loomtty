@@ -217,7 +217,7 @@ preset_widths = [
 | `vertical_swipe_threshold` | float | `50.0` | Vertical swipe activation distance. |
 | `horizontal_swipe_threshold` | float | `50.0` | Horizontal swipe activation distance. |
 | `smooth_scroll` | bool | `true` | Smooth (pixel) scrolling. |
-| `scroll_pixels_per_line` | float | `20.0` | Pixels per line for discrete scroll. |
+| `scroll_pixels_per_line` | float | `20.0` | Touchpad travel per scrolled line when `smooth_scroll` is on, in logical pixels (scaled by the display's scale factor). |
 
 ## `[remote]`
 

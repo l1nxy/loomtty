@@ -40,6 +40,22 @@ fn wheel_steps_from_delta(delta: MouseScrollDelta) -> i32 {
     }
 }
 
+/// Add `delta` to `accum` and take out the whole multiples of `unit`,
+/// leaving the remainder (same sign, smaller than `unit`) for the next
+/// event. Pixel wheel events come many per gesture and each is usually a
+/// fraction of a row, so rounding them one by one turns a short flick into
+/// one step per event.
+fn take_whole_steps(accum: &mut f64, delta: f64, unit: f64) -> i32 {
+    if !(unit.is_finite() && unit > 0.0 && delta.is_finite()) {
+        *accum = 0.0;
+        return 0;
+    }
+    let total = *accum + delta;
+    let steps = (total / unit).trunc();
+    *accum = total - steps * unit;
+    steps as i32
+}
+
 impl App {
     // ── Coordinate conversion ──
 
@@ -1175,6 +1191,7 @@ impl App {
 
         self.handle_discrete_scroll(
             delta,
+            phase,
             has_mouse,
             is_alt_screen,
             has_alternate_scroll,
@@ -1273,7 +1290,10 @@ impl App {
             }
             TouchPhase::Moved | TouchPhase::Ended | TouchPhase::Cancelled => {
                 self.gestures.scroll_accum += py;
-                let ppl = self.core.config.gesture.scroll_pixels_per_line;
+                // The setting is in logical pixels; wheel deltas arrive in
+                // physical pixels, so a HiDPI display would otherwise scroll
+                // faster by its scale factor.
+                let ppl = self.core.config.gesture.scroll_pixels_per_line * self.dpi_scale.max(0.1);
                 let lines = (self.gestures.scroll_accum / ppl) as i64;
                 if lines != 0
                     && let Some(pid) = target_pid
@@ -1293,11 +1313,16 @@ impl App {
     fn handle_discrete_scroll(
         &mut self,
         delta: MouseScrollDelta,
+        phase: TouchPhase,
         has_mouse: bool,
         is_alt_screen: bool,
         has_alternate_scroll: bool,
         target_pid: Option<u64>,
     ) {
+        if phase == TouchPhase::Started {
+            // A new touchpad gesture does not inherit the last one's leftover.
+            self.gestures.scroll_pixels_accum = 0.0;
+        }
         let dy = match delta {
             MouseScrollDelta::LineDelta(_, y) => {
                 // Accumulate fractional lines: hi-res / free-spin wheels report
@@ -1309,12 +1334,12 @@ impl App {
                 lines * 3
             }
             MouseScrollDelta::PixelDelta(pos) => {
+                // One step per full row of travel, remainder carried over.
+                // Rounding each event on its own made every event of half a
+                // row or more a full step, so a smoothed wheel notch or a
+                // touchpad flick (dozens of events) scrolled dozens of rows.
                 let (_, ch) = self.cell_dimensions();
-                if ch > 0.0 {
-                    (pos.y as f32 / ch).round() as i32
-                } else {
-                    0
-                }
+                take_whole_steps(&mut self.gestures.scroll_pixels_accum, pos.y, ch as f64)
             }
         };
         if dy == 0 {
@@ -1427,7 +1452,7 @@ fn mode_reports_mouse(mode_flags: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, mode_reports_mouse};
+    use super::{App, mode_reports_mouse, take_whole_steps};
     use loom_config::config::{LoomConfig, StatusBarPosition, TabBarPosition};
     use loom_layout::column::ColumnWidth;
     use loom_protocol::message::{MODE_ALT_SCREEN, MODE_MOUSE_REPORT};
@@ -1448,6 +1473,58 @@ mod tests {
             .active_mut()
             .add_column_right(1, ColumnWidth::Proportion(1.0));
         app
+    }
+
+    #[test]
+    fn pixel_wheel_events_add_up_to_whole_rows() {
+        // A smoothed wheel notch: 30 events of half a row each (15 px on a
+        // 30 px row). Rounding each one gave 30 steps; the travel is 15 rows.
+        let mut accum = 0.0;
+        let steps: i32 = (0..30)
+            .map(|_| take_whole_steps(&mut accum, 15.0, 30.0))
+            .sum();
+        assert_eq!(steps, 15);
+        assert_eq!(accum, 0.0);
+
+        // Events smaller than a row produce nothing until a full row is in.
+        let mut accum = 0.0;
+        let per_event: Vec<i32> = (0..5)
+            .map(|_| take_whole_steps(&mut accum, 7.0, 30.0))
+            .collect();
+        assert_eq!(per_event, [0, 0, 0, 0, 1]);
+        assert_eq!(accum, 5.0);
+
+        // One large event is several rows, and the rest is kept.
+        let mut accum = 0.0;
+        assert_eq!(take_whole_steps(&mut accum, 100.0, 30.0), 3);
+        assert_eq!(accum, 10.0);
+    }
+
+    #[test]
+    fn pixel_wheel_remainder_keeps_its_sign_and_cancels_on_reversal() {
+        let mut accum = 0.0;
+        assert_eq!(take_whole_steps(&mut accum, -20.0, 30.0), 0);
+        assert_eq!(accum, -20.0);
+        assert_eq!(take_whole_steps(&mut accum, -20.0, 30.0), -1);
+        assert_eq!(accum, -10.0);
+        // Turning back first uses up what was left in the other direction.
+        assert_eq!(take_whole_steps(&mut accum, 25.0, 30.0), 0);
+        assert_eq!(accum, 15.0);
+        assert_eq!(take_whole_steps(&mut accum, 25.0, 30.0), 1);
+        assert_eq!(accum, 10.0);
+    }
+
+    #[test]
+    fn pixel_wheel_ignores_a_bad_row_height_or_delta() {
+        let mut accum = 12.0;
+        assert_eq!(take_whole_steps(&mut accum, 50.0, 0.0), 0);
+        assert_eq!(accum, 0.0);
+        let mut accum = 12.0;
+        assert_eq!(take_whole_steps(&mut accum, f64::NAN, 30.0), 0);
+        assert_eq!(accum, 0.0);
+        let mut accum = 12.0;
+        assert_eq!(take_whole_steps(&mut accum, 50.0, f64::INFINITY), 0);
+        assert_eq!(accum, 0.0);
     }
 
     #[test]

@@ -714,7 +714,7 @@ fn hostile_files_are_skipped_not_fatal() {
     // escape sequence in the subject.
     fs::write(
         new_dir.join("0000000000007-hhhhhh-iiiiii.md"),
-        "id: hhhhhh-iiiiii\r\nfrom: workpc:builder\r\nto: main\r\nsubject: a\u{1b}[31m: b\r\nsent: 5\r\nextra line\r\n---\r\nhand body",
+        "id: hhhhhh-iiiiii\r\nfrom: build:builder\r\nto: main\r\nsubject: a\u{1b}[31m: b\r\nsent: 5\r\nextra line\r\n---\r\nhand body",
     )
     .unwrap();
 
@@ -722,7 +722,7 @@ fn hostile_files_are_skipped_not_fatal() {
     let (messages, _, _) = expect_messages(reply(&mut rx));
     let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["hhhhhh-iiiiii", good.as_str()]);
-    assert_eq!(messages[0].from, "workpc:builder");
+    assert_eq!(messages[0].from, "build:builder");
     assert_eq!(messages[0].subject, "a[31m: b");
     assert_eq!(messages[0].body, "hand body");
     // Unusable files stay where they are.
@@ -736,6 +736,95 @@ fn hostile_files_are_skipped_not_fatal() {
         reply(&mut rx),
         ServerMessage::PeerListReply { .. }
     ));
+}
+
+#[test]
+fn an_original_left_in_new_after_delivery_is_not_delivered_again() {
+    let tmp = TempDir::new().unwrap();
+    let mut server = server_in(tmp.path());
+    let mut rx = connect(&mut server, 1);
+    let (id, _, _) = send(&mut server, &mut rx, 1, send_msg("dup", "a", "", "once"));
+    let new_dir = tmp.path().join("dup").join("new");
+    let queued = files_in(&new_dir);
+    let original = fs::read(new_dir.join(&queued[0])).unwrap();
+    request(&mut server, 1, recv_msg("dup", false, None));
+    let (messages, _, _) = expect_messages(reply(&mut rx));
+    assert_eq!(messages[0].id, id);
+    // The removal from new/ failed (or the server stopped right after
+    // the rename): the original is back next to its seen/ copy.
+    fs::write(new_dir.join(&queued[0]), &original).unwrap();
+
+    // Not counted as unread, not listed twice.
+    request(&mut server, 1, ClientMessage::PeerList);
+    let ServerMessage::PeerListReply { peers, .. } = reply(&mut rx) else {
+        panic!("expected PeerListReply");
+    };
+    assert_eq!(peers[0].unread, 0);
+    let entries = log_entries(&mut server, &mut rx, 1, Some("dup"));
+    assert_eq!(states(&entries), [PeerMsgState::Delivered]);
+    let (_, _, status) = send(&mut server, &mut rx, 1, send_msg("other", "dup", "", "x"));
+    assert!(matches!(status, PeerDelivery::Queued { unread: 1, .. }));
+
+    // Not handed out again, and the leftover is cleaned up.
+    request(&mut server, 1, recv_msg("dup", false, None));
+    let (messages, remaining, reason) = expect_messages(reply(&mut rx));
+    assert!(messages.is_empty());
+    assert_eq!((remaining, reason), (0, PeerRecvReason::Empty));
+    assert!(files_in(&new_dir).is_empty());
+    assert_eq!(files_in(&tmp.path().join("dup").join("seen")), queued);
+
+    // Behind a fresh message, the leftover is neither delivered nor
+    // counted in `remaining`.
+    let (fresh, _, _) = send(&mut server, &mut rx, 1, send_msg("dup", "a", "", "fresh"));
+    fs::write(new_dir.join(&queued[0]), &original).unwrap();
+    request(&mut server, 1, recv_msg("dup", false, None));
+    let (messages, remaining, _) = expect_messages(reply(&mut rx));
+    let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!((ids, remaining), (vec![fresh.as_str()], 0));
+    assert!(files_in(&new_dir).is_empty());
+}
+
+#[test]
+fn log_limit_skips_unparsable_files_among_the_newest() {
+    let tmp = TempDir::new().unwrap();
+    let mut server = server_in(tmp.path());
+    let mut rx = connect(&mut server, 1);
+    let subjects = ["one", "two", "three"];
+    for s in subjects {
+        send(&mut server, &mut rx, 1, send_msg("main", "a", s, "b"));
+    }
+    request(&mut server, 1, recv_msg("main", false, None));
+    drain(&mut rx);
+    send(&mut server, &mut rx, 1, send_msg("main", "a", "four", "b"));
+    // Newer than everything else, and unreadable.
+    let seen_dir = tmp.path().join("main").join("seen");
+    fs::write(seen_dir.join("9999999999998-aaaaaa-bbbbbb.md"), "no header").unwrap();
+    fs::write(seen_dir.join("9999999999999-aaaaaa-cccccc.md"), b"\xff").unwrap();
+
+    let log = |server: &mut Server, rx: &mut mpsc::Receiver<Bytes>, limit| {
+        request(
+            server,
+            1,
+            ClientMessage::PeerLog {
+                name: Some("main".into()),
+                limit,
+            },
+        );
+        match reply(rx) {
+            ServerMessage::PeerLogReply { entries } => {
+                entries.into_iter().map(|e| e.subject).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    // The queued "four" arrived after the delivered three; the bad files
+    // do not use up the limit.
+    assert_eq!(log(&mut server, &mut rx, 2), ["three", "four"]);
+    assert_eq!(
+        log(&mut server, &mut rx, 10),
+        ["one", "two", "three", "four"]
+    );
+    assert!(log(&mut server, &mut rx, 0).is_empty());
 }
 
 #[test]
@@ -826,7 +915,7 @@ fn log_states_follow_last_active() {
         &mut server,
         &mut rx,
         1,
-        send_msg("other", "workpc:main", "", "x"),
+        send_msg("other", "build:main", "", "x"),
     );
     assert_eq!(server.last_active("main"), before);
     let entries = log_entries(&mut server, &mut rx, 1, Some("main"));
@@ -932,13 +1021,13 @@ fn list_reports_mailboxes_waiters_and_host() {
         &mut server,
         &mut rx,
         1,
-        send_msg("reviewer", "workpc:builder", "", "1"),
+        send_msg("reviewer", "build:builder", "", "1"),
     );
     send(
         &mut server,
         &mut rx,
         1,
-        send_msg("reviewer", "workpc:builder", "", "2"),
+        send_msg("reviewer", "build:builder", "", "2"),
     );
     request(&mut server, 2, recv_msg("main", true, None));
     fs::create_dir_all(tmp.path().join("Not-A-Name")).unwrap();

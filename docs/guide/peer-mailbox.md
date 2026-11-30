@@ -104,6 +104,9 @@ Across machines:
    host = "laptop"
    ```
 
+   Restart `loomtty-server` after setting or changing it: the server reads
+   `[peer] host` only when it starts.
+
 Messages from another machine arrive as `laptop:main`; replying to exactly
 that address goes back through the recipient's own `[[remote.hosts]]` entry
 for `laptop`.

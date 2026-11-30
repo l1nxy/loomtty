@@ -209,9 +209,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_peer_address("workpc:builder").unwrap(),
+            parse_peer_address("build:builder").unwrap(),
             PeerAddress {
-                host: Some("workpc"),
+                host: Some("build"),
                 name: "builder"
             }
         );

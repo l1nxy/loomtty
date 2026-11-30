@@ -336,6 +336,10 @@ bare name; a mailbox on another machine by `host:name`.
 host = "laptop"
 ```
 
+`loomtty-server` reads `host` when it starts: restart it after changing the
+value. (The `loomtty peer` command reads it on every call, so until the
+restart the two disagree about which senders are local.)
+
 ## `[keys]`
 
 The leader key and all keybinding tables. See [Keybindings](/guide/keybindings)

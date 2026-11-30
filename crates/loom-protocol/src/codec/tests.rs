@@ -1074,7 +1074,7 @@ fn sample_peer_message() -> PeerMessage {
     PeerMessage {
         id: "k3f9a2-x81mqd".to_string(),
         thread: "k3f9a2".to_string(),
-        from: "workpc:builder".to_string(),
+        from: "build:builder".to_string(),
         to: "main".to_string(),
         subject: "构建结果: ok".to_string(),
         reply_to: Some("k3f9a2-000000".to_string()),

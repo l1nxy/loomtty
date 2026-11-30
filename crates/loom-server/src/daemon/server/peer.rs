@@ -311,7 +311,7 @@ impl Server {
             PeerDelivery::Delivered
         } else {
             PeerDelivery::Queued {
-                unread: count_u32(list_mail(&self.peer.mailbox(to).join(NEW_DIR)).len()),
+                unread: count_u32(list_queued(&self.peer.mailbox(to)).len()),
                 last_seen_ms: self.last_active(to),
             }
         };
@@ -378,7 +378,7 @@ impl Server {
             .into_iter()
             .map(|name| PeerInfo {
                 waiting: self.peer.waits.contains_key(&name),
-                unread: count_u32(list_mail(&self.peer.mailbox(&name).join(NEW_DIR)).len()),
+                unread: count_u32(list_queued(&self.peer.mailbox(&name)).len()),
                 last_seen_ms: self.last_active(&name),
                 name,
             })
@@ -398,54 +398,64 @@ impl Server {
             None => list_mailboxes(&self.peer.mail_root),
         };
 
-        let mut all: Vec<(u64, String, PeerLogEntry)> = Vec::new();
+        // File names alone give the arrival order, so only the newest
+        // files' headers are read: `seen/` is never cleaned up and may
+        // hold thousands of files.
+        let mut files: Vec<(MailFile, bool, Option<u64>)> = Vec::new();
         for name in &names {
             let dir = self.peer.mailbox(name);
             let last_active = self.last_active(name);
-            for (state_dir, queued) in [(NEW_DIR, true), (SEEN_DIR, false)] {
-                for file in list_mail(&dir.join(state_dir)) {
-                    let header = match read_header(&file.path) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            log::warn!("peer: skipping {}: {e}", file.path.display());
-                            continue;
-                        }
-                    };
-                    let state = if queued {
-                        PeerMsgState::Queued
-                    } else if header
-                        .delivered_ms
-                        .is_some_and(|d| last_active.is_some_and(|la| d < la))
-                    {
-                        PeerMsgState::Read
-                    } else {
-                        PeerMsgState::Delivered
-                    };
-                    let entry = PeerLogEntry {
-                        id: header.id,
-                        thread: header.thread,
-                        from: header.from,
-                        to: header.to,
-                        subject: header.subject,
-                        sent_ms: header.sent_ms,
-                        delivered_ms: if queued { None } else { header.delivered_ms },
-                        state,
-                        path: path_string(&file.path),
-                    };
-                    all.push((file.arrival_ms, file.file_name, entry));
-                }
-            }
+            files.extend(
+                list_queued(&dir)
+                    .into_iter()
+                    .map(|f| (f, true, last_active)),
+            );
+            files.extend(
+                list_mail(&dir.join(SEEN_DIR))
+                    .into_iter()
+                    .map(|f| (f, false, last_active)),
+            );
         }
-        all.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        files.sort_by(|a, b| {
+            (a.0.arrival_ms, &a.0.file_name).cmp(&(b.0.arrival_ms, &b.0.file_name))
+        });
 
         // The most recent `limit` entries that fit in one frame, oldest
         // first.
         let mut entries = Vec::new();
         let mut size = ENVELOPE_BYTES;
-        for (_, _, entry) in all.into_iter().rev() {
+        for (file, queued, last_active) in files.into_iter().rev() {
             if entries.len() >= limit as usize {
                 break;
             }
+            let header = match read_header(&file.path) {
+                Ok(h) => h,
+                Err(e) => {
+                    log::warn!("peer: skipping {}: {e}", file.path.display());
+                    continue;
+                }
+            };
+            let state = if queued {
+                PeerMsgState::Queued
+            } else if header
+                .delivered_ms
+                .is_some_and(|d| last_active.is_some_and(|la| d < la))
+            {
+                PeerMsgState::Read
+            } else {
+                PeerMsgState::Delivered
+            };
+            let entry = PeerLogEntry {
+                id: header.id,
+                thread: header.thread,
+                from: header.from,
+                to: header.to,
+                subject: header.subject,
+                sent_ms: header.sent_ms,
+                delivered_ms: if queued { None } else { header.delivered_ms },
+                state,
+                path: path_string(&file.path),
+            };
             let len = log_entry_len(&entry);
             if size + len > MAX_BATCH_BYTES {
                 break;
@@ -545,7 +555,24 @@ impl Server {
     ) -> Result<Option<Vec<String>>, DeliverError> {
         let dir = self.peer.mailbox(name);
         let seen_dir = dir.join(SEEN_DIR);
-        let queued = list_mail(&dir.join(NEW_DIR));
+        let mut queued = list_mail(&dir.join(NEW_DIR));
+        // An original whose seen/ copy exists was handed out already; only
+        // removing it failed (a file held open elsewhere, or the server
+        // stopped in between). Removing it now cannot lose a message: the
+        // seen/ copy is renamed into place only after its frame was queued.
+        queued.retain(|file| {
+            if !seen_dir.join(&file.file_name).exists() {
+                return true;
+            }
+            match fs::remove_file(&file.path) {
+                Ok(()) => log::info!("peer: removed {}: already delivered", file.path.display()),
+                Err(e) => log::warn!(
+                    "peer: {} was already delivered but cannot be removed: {e}",
+                    file.path.display()
+                ),
+            }
+            false
+        });
         if queued.is_empty() {
             return Ok(None);
         }
@@ -635,6 +662,9 @@ impl Server {
                 continue;
             }
             if let Err(e) = fs::remove_file(new_path) {
+                // Its seen/ copy now marks it as delivered: it is not
+                // counted or handed out again, and the next delivery
+                // retries the removal.
                 log::error!("peer: cannot remove {}: {e}", new_path.display());
             }
         }
@@ -876,6 +906,16 @@ fn list_mail(dir: &Path) -> Vec<MailFile> {
         })
         .collect();
     files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    files
+}
+
+/// Queued messages of the mailbox at `mailbox`, in arrival order. A
+/// `new/` file whose name is already in `seen/` was delivered (see
+/// [`Server::deliver_batch`]) and is not queued.
+fn list_queued(mailbox: &Path) -> Vec<MailFile> {
+    let seen_dir = mailbox.join(SEEN_DIR);
+    let mut files = list_mail(&mailbox.join(NEW_DIR));
+    files.retain(|f| !seen_dir.join(&f.file_name).exists());
     files
 }
 

@@ -696,7 +696,7 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
                 messages: vec![PeerMessage {
                     id: "k3f9a2-x81mqd".into(),
                     thread: "k3f9a2".into(),
-                    from: "workpc:builder".into(),
+                    from: "build:builder".into(),
                     to: "main".into(),
                     subject: "build result".into(),
                     reply_to: None,
@@ -711,7 +711,7 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
             r#"{ tag: "PeerMessages", messages: [{
               id: "k3f9a2-x81mqd",
               thread: "k3f9a2",
-              from: "workpc:builder",
+              from: "build:builder",
               to: "main",
               subject: "build result",
               replyTo: null,

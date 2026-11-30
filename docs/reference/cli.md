@@ -149,7 +149,7 @@ active in that pane.
 Named, durable mailboxes inside `loomtty-server`, so agents (or scripts) can
 hand work to each other and wait for the answer without polling. See
 [Peer Mailboxes](/guide/peer-mailbox) for the model. Add `--json` to any
-subcommand to print the server's reply as JSON.
+subcommand to print the server's reply as JSON (see **JSON output** below).
 
 ```bash
 loomtty peer send <to> --from <me> [-s SUBJECT] [-f FILE] [--reply-to ID] [--json]
@@ -163,7 +163,7 @@ loomtty peer log [[HOST:]NAME] [-n 20] [--json]
 | `send` | `<to>` | Send a message. The body is read from `-f FILE`, else from stdin. Prints the delivery status and the new message id. |
 | `recv` | `<me>` | Take the messages queued in mailbox `<me>` on this machine and print them. |
 | `ls` | `[HOST]` | List the mailboxes on this machine (or on `HOST`): waiting receiver, unread count, last seen. |
-| `log` | `[[HOST:]NAME]` | Recent messages of one mailbox, or of every mailbox on this machine when no name is given (oldest first). |
+| `log` | `[[HOST:]NAME]` | Recent messages of one mailbox, or of every mailbox on this machine when no name is given, grouped by thread. |
 
 **Addresses.** `name` is a mailbox on this machine; `host:name` is a mailbox
 on another machine, where `host` is the `name` of a saved `[[remote.hosts]]`
@@ -202,11 +202,11 @@ Each message is framed by lines carrying a random marker that changes on
 every call, so a message body cannot fake the end of a message:
 
 ```text
-=== [7f3a] message 1/2  id k3f9a2-x81mqd  thread k3f9a2  from build:builder  2026-11-30 16:40:12
-=== [7f3a] subject: build result
-=== [7f3a] file: /home/me/.local/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md
+=== [7f3a9c21] message 1/2  id k3f9a2-x81mqd  thread k3f9a2  from build:builder  2026-11-30 16:40:12
+=== [7f3a9c21] subject: build result
+=== [7f3a9c21] file: /home/me/.local/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md
 <body>
-=== [7f3a] end  (1 more queued)
+=== [7f3a9c21] end  (1 more queued)
 ```
 
 A `reply to: <id>` line follows the subject on replies. Bodies over 8 KiB are
@@ -232,9 +232,21 @@ invalid usage.
 | ---- | ------- | ----------- |
 | `-n`, `--limit <n>` | `20` | Number of (newest) entries to show. |
 
-`log` columns are `TIME`, `STATE` (`queued`, `delivered` or `read`), `FROM`,
-`TO`, `ID` and `SUBJECT`; the thread is the first six characters of the id.
+`log` columns are `THREAD`, `TIME`, `STATE` (`queued`, `delivered` or
+`read`), `FROM`, `TO`, `ID` and `SUBJECT`. The newest entries are shown one
+thread per block, blocks separated by a blank line: the thread with the most
+recent message comes last, and the messages of a thread are in arrival order.
 `--json` adds each message's file path.
+
+**JSON output.** Times are Unix milliseconds;
+`null` means "none".
+
+| Subcommand | Output |
+| ---------- | ------ |
+| `send` | `{"id", "thread", "status"}`, where `status` is `"delivered"` or `"queued"`; a queued message also has `"unread"` (queued messages, this one included) and `"last_seen_ms"` (`null` if the name was never used). |
+| `recv` | `{"messages", "remaining", "reason"}`, where `reason` is `"messages"`, `"empty"`, `"timeout"` or `"preempted"`, and each message has `id`, `thread`, `from`, `to`, `subject`, `reply_to`, `sent_ms`, `delivered_ms`, `path` and `body`. |
+| `ls` | `{"host", "peers"}`; each peer has `name`, `waiting`, `unread` and `last_seen_ms`. |
+| `log` | `{"entries"}`, oldest first (not grouped); each entry has `id`, `thread`, `from`, `to`, `subject`, `sent_ms`, `delivered_ms`, `state` (`"queued"`, `"delivered"` or `"read"`) and `path`. |
 
 **Requirements.** Both ends run loomtty 0.3.0 or newer (an older server is
 reported as such). Cross-machine requests go through

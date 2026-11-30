@@ -79,10 +79,10 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
             }, paneIds: [1n, 2n] } },
   { name: "PeerSendResult queued (struct variant)", hex: "81ae5065657253656e64526573756c7493ad6b33663961322d7838316d7164a66b336639613281a65175657565649202cf0000019ad3eb6b39", value: { tag: "PeerSendResult", id: "k3f9a2-x81mqd", thread: "k3f9a2", status: { tag: "Queued", unread: 2, lastSeenMs: 1764492012345n } } },
   { name: "PeerSendResult delivered (unit variant)", hex: "81ae5065657253656e64526573756c7493ad6b33663961322d7838316d7164a66b3366396132a944656c697665726564", value: { tag: "PeerSendResult", id: "k3f9a2-x81mqd", thread: "k3f9a2", status: { tag: "Delivered" } } },
-  { name: "PeerMessages batch", hex: "81ac506565724d6573736167657393919aad6b33663961322d7838316d7164a66b3366396132ae776f726b70633a6275696c646572a46d61696eac6275696c6420726573756c74c0cf0000019ad3eb6b39cf0000019ad3eb6b70d9392f73746174652f6c6f6f6d2f6d61696c2f6d61696e2f7365656e2f313736343439323031323334352d6b33663961322d7838316d71642e6d64a36f6b0a00a84d65737361676573", value: { tag: "PeerMessages", messages: [{
+  { name: "PeerMessages batch", hex: "81ac506565724d6573736167657393919aad6b33663961322d7838316d7164a66b3366396132ad6275696c643a6275696c646572a46d61696eac6275696c6420726573756c74c0cf0000019ad3eb6b39cf0000019ad3eb6b70d9392f73746174652f6c6f6f6d2f6d61696c2f6d61696e2f7365656e2f313736343439323031323334352d6b33663961322d7838316d71642e6d64a36f6b0a00a84d65737361676573", value: { tag: "PeerMessages", messages: [{
               id: "k3f9a2-x81mqd",
               thread: "k3f9a2",
-              from: "workpc:builder",
+              from: "build:builder",
               to: "main",
               subject: "build result",
               replyTo: null,

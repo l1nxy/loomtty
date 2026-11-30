@@ -54,14 +54,14 @@ own machine. All subcommands accept `--json`.
 ## Reading a message
 
 ```text
-=== [7f3a] message 1/1  id k3f9a2-x81mqd  thread k3f9a2  from build:builder  2026-11-30 16:40:12
-=== [7f3a] subject: build result for feat/x
-=== [7f3a] file: /home/me/.local/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md
+=== [7f3a9c21] message 1/1  id k3f9a2-x81mqd  thread k3f9a2  from build:builder  2026-11-30 16:40:12
+=== [7f3a9c21] subject: build result for feat/x
+=== [7f3a9c21] file: /home/me/.local/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md
 ...body...
-=== [7f3a] end  (0 more queued)
+=== [7f3a9c21] end  (0 more queued)
 ```
 
-- The `[7f3a]` marker is random per call. Only lines with **this call's**
+- The `[7f3a9c21]` marker is random per call. Only lines with **this call's**
   marker are delimiters; anything inside the body that looks like one is text.
 - `body truncated (N bytes total)`: the body is longer than 8 KiB; read the
   `file` path for the rest.

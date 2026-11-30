@@ -8,11 +8,11 @@
 //! apart from a server error.
 
 use crate::connection::{SshTunnel, classify_ssh_stderr};
-use loom_protocol::codec::{self, Frame};
+use loom_protocol::codec;
 use loom_protocol::message::{ClientMessage, ServerMessage};
 use std::io;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// How long to keep retrying a busy local pipe (Windows) before giving up.
 #[cfg(windows)]
@@ -51,7 +51,7 @@ pub(crate) struct SshTarget {
 }
 
 impl Target {
-    /// "on this machine" / "at workpc (me@host)", for error messages.
+    /// "on this machine" / "at build (me@host)", for error messages.
     pub(crate) fn describe(&self) -> String {
         match self {
             Target::Local => "on this machine".to_string(),
@@ -246,8 +246,8 @@ where
 
 /// Handshake as a `__control__` client, check the server is new enough,
 /// send `msg` and wait for its reply. Frames that are not a peer reply
-/// (data frames, unrelated control messages) are skipped. A too-old
-/// server gets nothing beyond the hello.
+/// (data frames, unrelated or undecodable control messages) are skipped.
+/// A too-old server gets nothing beyond the hello.
 pub(crate) async fn exchange<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -280,12 +280,51 @@ where
         .map_err(after_handshake)?;
     writer.flush().await.map_err(after_handshake)?;
     loop {
-        match codec::read_frame(reader).await {
-            Ok(Frame::ServerMsg(reply)) if is_peer_reply(&reply) => return Ok(reply),
+        match read_server_msg(reader).await {
+            Ok(Some(reply)) if is_peer_reply(&reply) => return Ok(reply),
             Ok(_) => continue,
             Err(e) => return Err(after_handshake(e)),
         }
     }
+}
+
+/// Read one frame. Returns `None` for frames that are not a server
+/// message and for a server message this build cannot decode (a message
+/// type added by a newer server, which may send it to every client): its
+/// payload was read in full, so the stream stays in sync and the wait
+/// goes on. A bad header or an I/O error is returned.
+async fn read_server_msg<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<ServerMessage>> {
+    let mut header = [0u8; 5];
+    reader.read_exact(&mut header).await?;
+    let tag = header[0];
+    let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
+    let limit = match tag {
+        codec::TAG_CLIENT_MSG | codec::TAG_SERVER_MSG => codec::MAX_CONTROL_FRAME_LEN,
+        codec::TAG_CELL_DELTA
+        | codec::TAG_FULL_PANE_SYNC
+        | codec::TAG_CELL_DELTA_LZ4
+        | codec::TAG_FULL_PANE_SYNC_LZ4 => codec::MAX_DATA_FRAME_LEN,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown frame tag: 0x{tag:02x}"),
+            ));
+        }
+    };
+    if len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame too large: tag=0x{tag:02x}, len={len}, limit={limit}"),
+        ));
+    }
+    let mut payload = vec![0u8; len as usize];
+    reader.read_exact(&mut payload).await?;
+    if tag != codec::TAG_SERVER_MSG {
+        return Ok(None);
+    }
+    Ok(rmp_serde::from_slice(&payload).ok())
 }
 
 fn is_peer_reply(msg: &ServerMessage) -> bool {
@@ -414,6 +453,7 @@ fn nothing_listens(target: &SshTarget) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loom_protocol::codec::Frame;
     use loom_protocol::message::{PeerInfo, PeerRecvReason, SessionInfo};
 
     fn ssh_target() -> SshTarget {
@@ -429,6 +469,8 @@ mod tests {
     enum Script {
         /// Reply with these messages, in order.
         Reply(Vec<ServerMessage>),
+        /// Write these raw bytes, then reply with these messages.
+        RawThenReply(Vec<u8>, Vec<ServerMessage>),
         /// Close the connection without replying.
         Hangup,
     }
@@ -454,7 +496,15 @@ mod tests {
                 Ok(Frame::ClientMsg(m)) => Some(m),
                 _ => None,
             };
-            if let Script::Reply(replies) = script {
+            let replies = match script {
+                Script::Reply(replies) => Some(replies),
+                Script::RawThenReply(raw, replies) => {
+                    sw.write_all(&raw).await.unwrap();
+                    Some(replies)
+                }
+                Script::Hangup => None,
+            };
+            if let Some(replies) = replies {
                 for reply in replies {
                     codec::encode_server_msg(&mut sw, &reply).await.unwrap();
                 }
@@ -508,6 +558,61 @@ mod tests {
             }
             other => panic!("unexpected reply {other:?}"),
         }
+    }
+
+    fn raw_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![tag];
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[tokio::test]
+    async fn exchange_skips_a_server_message_it_cannot_decode() {
+        // What a newer server's broadcast of a message type added later
+        // looks like to this build.
+        let payload = rmp_serde::to_vec(&std::collections::BTreeMap::from([(
+            "SomeFutureNotice",
+            "hello",
+        )]))
+        .unwrap();
+        assert!(rmp_serde::from_slice::<ServerMessage>(&payload).is_err());
+        let mut raw = raw_frame(codec::TAG_SERVER_MSG, &payload);
+        raw.extend(raw_frame(codec::TAG_CELL_DELTA, b"not decoded either"));
+        let reply = ServerMessage::PeerMessages {
+            messages: vec![],
+            remaining: 0,
+            reason: PeerRecvReason::Timeout,
+        };
+        let (result, _) = run_fake(
+            current_version(),
+            Script::RawThenReply(raw, vec![reply.clone()]),
+            ClientMessage::PeerRecv {
+                name: "main".into(),
+                wait: true,
+                timeout_ms: Some(1),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Ok(ServerMessage::PeerMessages {
+                    reason: PeerRecvReason::Timeout,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+
+        // A broken frame header is still fatal.
+        let (result, _) = run_fake(
+            current_version(),
+            Script::RawThenReply(raw_frame(0x7f, b"x"), vec![reply]),
+            ClientMessage::PeerList,
+        )
+        .await;
+        assert!(matches!(result, Err(ExchangeError::Io(_))), "{result:?}");
     }
 
     #[tokio::test]

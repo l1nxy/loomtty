@@ -727,7 +727,7 @@ mod tests {
     fn peer_send_flags() {
         let (sub, json) = parse_peer(&[
             "send",
-            "workpc:builder",
+            "build:builder",
             "--from",
             "main",
             "-s",
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(
             sub,
             PeerSubcommand::Send {
-                to: "workpc:builder".into(),
+                to: "build:builder".into(),
                 from: Some("main".into()),
                 subject: Some("hello".into()),
                 file: Some("notes.md".into()),
@@ -804,10 +804,10 @@ mod tests {
     fn peer_ls_and_log() {
         assert_eq!(parse_peer(&["ls"]).0, PeerSubcommand::Ls { host: None });
         assert_eq!(
-            parse_peer(&["ls", "workpc", "--json"]),
+            parse_peer(&["ls", "build", "--json"]),
             (
                 PeerSubcommand::Ls {
-                    host: Some("workpc".into())
+                    host: Some("build".into())
                 },
                 true
             )
@@ -820,9 +820,9 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_peer(&["log", "workpc:builder", "-n", "5"]).0,
+            parse_peer(&["log", "build:builder", "-n", "5"]).0,
             PeerSubcommand::Log {
-                address: Some("workpc:builder".into()),
+                address: Some("build:builder".into()),
                 limit: 5
             }
         );

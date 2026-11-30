@@ -13,7 +13,7 @@ mod transport;
 use crate::cli::PeerSubcommand;
 use loom_config::config::LoomConfig;
 use loom_config::schema::RemoteHostConfig;
-use loom_protocol::message::{ClientMessage, ServerMessage};
+use loom_protocol::message::{ClientMessage, PeerDelivery, PeerLogEntry, ServerMessage};
 use loom_session::names::validate_peer_name;
 use loom_session::peer as rules;
 use render::{EXIT_ERROR, EXIT_OK, EXIT_PREEMPTED};
@@ -91,7 +91,7 @@ impl<'a> PeerEnv<'a> {
         )
     }
 
-    /// How this server is called in messages ("on workpc ..." /
+    /// How this server is called in messages ("on build ..." /
     /// "on this machine ...").
     fn server_label(&self, target: &Target) -> String {
         match target {
@@ -391,15 +391,55 @@ fn emit_json(value: &serde_json::Value) -> CmdResult<()> {
     })
 }
 
+/// `send --json`: flat, with lowercase `status`; `unread` and
+/// `last_seen_ms` only when the message was queued.
+fn send_json(id: &str, thread: &str, status: &PeerDelivery) -> serde_json::Value {
+    match *status {
+        PeerDelivery::Delivered => serde_json::json!({
+            "id": id,
+            "thread": thread,
+            "status": "delivered",
+        }),
+        PeerDelivery::Queued {
+            unread,
+            last_seen_ms,
+        } => serde_json::json!({
+            "id": id,
+            "thread": thread,
+            "status": "queued",
+            "unread": unread,
+            "last_seen_ms": last_seen_ms,
+        }),
+    }
+}
+
+/// `log --json`: the entries as the server sent them (oldest first), with
+/// a lowercase `state`.
+fn log_json(entries: &[PeerLogEntry]) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": e.id,
+                "thread": e.thread,
+                "from": e.from,
+                "to": e.to,
+                "subject": e.subject,
+                "sent_ms": e.sent_ms,
+                "delivered_ms": e.delivered_ms,
+                "state": render::state_label(e.state),
+                "path": e.path,
+            })
+        })
+        .collect();
+    serde_json::json!({ "entries": entries })
+}
+
 fn handle_send_reply(reply: ServerMessage, view: &SendView, json: bool) -> CmdResult<i32> {
     match reply {
         ServerMessage::PeerSendResult { id, thread, status } => {
             if json {
-                emit_json(&serde_json::json!({
-                    "id": id,
-                    "thread": thread,
-                    "status": status,
-                }))?;
+                emit_json(&send_json(&id, &thread, &status))?;
             } else {
                 let line = render::send_line(
                     &status,
@@ -437,7 +477,7 @@ fn handle_recv_reply(reply: ServerMessage, target: &Target, json: bool) -> CmdRe
                 emit_json(&serde_json::json!({
                     "messages": messages,
                     "remaining": remaining,
-                    "reason": reason,
+                    "reason": render::reason_label(reason),
                 }))?;
             } else if !messages.is_empty() {
                 let marker = render::random_marker();
@@ -482,7 +522,7 @@ fn handle_log_reply(reply: ServerMessage, target: &Target, json: bool) -> CmdRes
     match reply {
         ServerMessage::PeerLogReply { entries } => {
             if json {
-                emit_json(&serde_json::json!({ "entries": entries }))?;
+                emit_json(&log_json(&entries))?;
             } else {
                 emit(|out| render::write_log(out, &entries, &render::format_local_time))?;
             }
@@ -747,6 +787,65 @@ mod tests {
         let (target, _) = plan_log(&e, Some("laptop:main"), 5).unwrap();
         assert_eq!(target, Target::Local);
         assert!(plan_log(&e, Some("x:y:z"), 5).is_err());
+    }
+
+    #[test]
+    fn json_output_is_flat_and_lowercase() {
+        use loom_protocol::message::{PeerMsgState, PeerRecvReason};
+        assert_eq!(
+            send_json("k3f9a2-x81mqd", "k3f9a2", &PeerDelivery::Delivered),
+            serde_json::json!({"id": "k3f9a2-x81mqd", "thread": "k3f9a2", "status": "delivered"})
+        );
+        assert_eq!(
+            send_json(
+                "k3f9a2-x81mqd",
+                "k3f9a2",
+                &PeerDelivery::Queued {
+                    unread: 2,
+                    last_seen_ms: None
+                }
+            ),
+            serde_json::json!({
+                "id": "k3f9a2-x81mqd",
+                "thread": "k3f9a2",
+                "status": "queued",
+                "unread": 2,
+                "last_seen_ms": null,
+            })
+        );
+        let entry = PeerLogEntry {
+            id: "k3f9a2-x81mqd".into(),
+            thread: "k3f9a2".into(),
+            from: "build:builder".into(),
+            to: "main".into(),
+            subject: "s".into(),
+            sent_ms: 1,
+            delivered_ms: Some(2),
+            state: PeerMsgState::Read,
+            path: "/x".into(),
+        };
+        assert_eq!(
+            log_json(&[entry]),
+            serde_json::json!({"entries": [{
+                "id": "k3f9a2-x81mqd",
+                "thread": "k3f9a2",
+                "from": "build:builder",
+                "to": "main",
+                "subject": "s",
+                "sent_ms": 1,
+                "delivered_ms": 2,
+                "state": "read",
+                "path": "/x",
+            }]})
+        );
+        let reasons = [
+            PeerRecvReason::Messages,
+            PeerRecvReason::Empty,
+            PeerRecvReason::Timeout,
+            PeerRecvReason::Preempted,
+        ]
+        .map(render::reason_label);
+        assert_eq!(reasons, ["messages", "empty", "timeout", "preempted"]);
     }
 
     #[test]

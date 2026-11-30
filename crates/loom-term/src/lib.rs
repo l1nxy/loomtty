@@ -10,5 +10,6 @@ mod parser_suite;
 mod partial_buf;
 mod pending_events;
 pub mod pty;
+pub mod run;
 mod shell_integration;
 mod sixel;

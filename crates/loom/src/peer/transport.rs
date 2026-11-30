@@ -349,6 +349,13 @@ pub(crate) fn describe_ssh_error(e: &ExchangeError, target: &SshTarget, stderr: 
         ExchangeError::Handshake(io_err) => match (ssh_reason, last_line) {
             (Some(reason), _) => reason,
             (None, Some(line)) => format!("ssh to {} failed: {line}", target.name),
+            // A silent ssh that closes the forward before the hello: ssh
+            // logged in, but the remote port refused it. Win32-OpenSSH's
+            // sshd reports this by closing the channel, without the
+            // "open failed" line other sshd builds send.
+            (None, None) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
+                nothing_listens(target)
+            }
             (None, None) => format!("no loomtty-server answered {where_}: {io_err}"),
         },
         ExchangeError::ClosedBeforeReply => match (ssh_reason, last_line) {
@@ -391,13 +398,17 @@ pub(crate) fn classify_peer_ssh_stderr(stderr: &str, target: &SshTarget) -> Opti
         ));
     }
     if lower.contains("open failed") || lower.contains("stdio forwarding failed") {
-        return Some(format!(
-            "ssh reached {} but nothing listens on its 127.0.0.1:{}: the remote \
-             loomtty-server is not running, or [remote] enabled = true is not set there",
-            target.name, target.port
-        ));
+        return Some(nothing_listens(target));
     }
     classify_ssh_stderr(stderr).map(|reason| format!("ssh to {} failed: {reason}", target.name))
+}
+
+fn nothing_listens(target: &SshTarget) -> String {
+    format!(
+        "ssh reached {} but nothing listens on its 127.0.0.1:{}: the remote \
+         loomtty-server is not running, or [remote] enabled = true is not set there",
+        target.name, target.port
+    )
 }
 
 #[cfg(test)]
@@ -662,7 +673,20 @@ mod tests {
             ),
             "ssh to build failed: kex_exchange_identification: read: reset"
         );
-        assert!(describe_ssh_error(&e, &t, "").starts_with("no loomtty-server answered at build"));
+        // Win32-OpenSSH's sshd closes a refused forward without a word:
+        // a silent EOF before the hello means nothing listens there.
+        let msg = describe_ssh_error(&e, &t, "");
+        assert!(
+            msg.contains("ssh reached build but nothing listens on its 127.0.0.1:7890"),
+            "{msg}"
+        );
+        let garbled = ExchangeError::Handshake(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad server hello",
+        ));
+        assert!(
+            describe_ssh_error(&garbled, &t, "").starts_with("no loomtty-server answered at build")
+        );
         assert_eq!(
             describe_ssh_error(&ExchangeError::ClosedBeforeReply, &t, ""),
             CLOSED_BEFORE_REPLY

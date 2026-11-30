@@ -79,6 +79,13 @@ jobs:
           bash dist/macos/make-app.sh --version "$version" \
             --bindir "target/${{ matrix.target }}/release" --outdir target/macos
 
+      # Bundle Microsoft's ConPTY next to the server (inbox conhost crashes;
+      # see dist/windows/fetch-conpty.ps1). The installer step reuses these.
+      - name: Fetch ConPTY (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: dist\windows\fetch-conpty.ps1 -Dest "target\${{ matrix.target }}\release"
+
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -87,6 +94,8 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/loomtty.exe ${{ matrix.artifact }}/
           Copy-Item target/${{ matrix.target }}/release/loomtty-gui.exe ${{ matrix.artifact }}/
           Copy-Item target/${{ matrix.target }}/release/loomtty-server.exe ${{ matrix.artifact }}/
+          Copy-Item target/${{ matrix.target }}/release/conpty.dll ${{ matrix.artifact }}/
+          Copy-Item target/${{ matrix.target }}/release/OpenConsole.exe ${{ matrix.artifact }}/
           Copy-Item -Recurse crates/loom-server/shell-integration ${{ matrix.artifact }}/
           Compress-Archive -Path ${{ matrix.artifact }} -DestinationPath ${{ matrix.artifact }}.zip
 

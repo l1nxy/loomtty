@@ -94,6 +94,11 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "{#BinDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\{#MyGuiExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\{#MyServerExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; Microsoft's ConPTY (MIT, NuGet Microsoft.Windows.Console.ConPTY), staged into
+; BinDir by fetch-conpty.ps1. The server picks it over the inbox conhost, whose
+; stdin race crashes panes (microsoft/terminal#18816).
+Source: "{#BinDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceRoot}\crates\loom-server\shell-integration\*"; DestDir: "{app}\shell-integration"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceRoot}\assets\icons\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion

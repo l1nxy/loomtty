@@ -8,6 +8,13 @@ script that builds `loomtty-<version>-x86_64-setup.exe`. The installer:
 - installs `loomtty.exe` (CLI), `loomtty-gui.exe` (GUI launcher),
   `loomtty-server.exe`, the shell-integration scripts (`loom.{bash,zsh,fish,ps1}`),
   the icon, and the licence;
+- bundles Microsoft's ConPTY (`conpty.dll` + `OpenConsole.exe`, MIT, from the
+  `Microsoft.Windows.Console.ConPTY` NuGet package) next to the server, so panes
+  run on OpenConsole instead of the inbox `conhost.exe`, whose stdin race
+  ([microsoft/terminal#18816](https://github.com/microsoft/terminal/pull/18816))
+  crashes the pane when e.g. opencode exits on Ctrl+C. `fetch-conpty.ps1`
+  downloads the pinned package (SHA-256 checked) and stages both files into
+  `BinDir`; `build-installer.ps1` calls it automatically;
 - optionally adds the install directory to the user/system **PATH** and creates
   Start Menu / desktop shortcuts **pointing at `loomtty-gui.exe`**;
 - registers an uninstaller (Add/Remove Programs) that stops the background

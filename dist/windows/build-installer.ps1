@@ -69,7 +69,10 @@ if ($Build) {
     } finally { Pop-Location }
 }
 
-foreach ($exe in 'loomtty.exe', 'loomtty-gui.exe', 'loomtty-server.exe') {
+# Bundled ConPTY host; see fetch-conpty.ps1 for why.
+& (Join-Path $PSScriptRoot 'fetch-conpty.ps1') -Dest $BinDir
+
+foreach ($exe in 'loomtty.exe', 'loomtty-gui.exe', 'loomtty-server.exe', 'conpty.dll', 'OpenConsole.exe') {
     $p = Join-Path $BinDir $exe
     if (-not (Test-Path $p)) {
         throw "Missing $p`nBuild it first:  cargo build --release --features loomtty/gui-bin  (or pass -Build)"

@@ -3,14 +3,14 @@
 //!
 //! The server stores and hands out messages; this module is the CLI side:
 //! argument checks, resolving `host:name` addresses against
-//! `[[remote.hosts]]`, one request per invocation over [`transport`], and
+//! `[[remote.hosts]]`, one request per invocation over [`crate::rpc`], and
 //! rendering the reply. Long waits (`recv --wait`) are always local; the
 //! cross-machine hop is the sender's ssh connection.
 
-mod render;
-mod transport;
+pub(crate) mod render;
 
 use crate::cli::PeerSubcommand;
+use crate::rpc::{self as transport, PEER, SshTarget, Target};
 use loom_config::config::LoomConfig;
 use loom_config::schema::RemoteHostConfig;
 use loom_protocol::message::{ClientMessage, PeerDelivery, PeerLogEntry, ServerMessage};
@@ -19,7 +19,6 @@ use loom_session::peer as rules;
 use render::{EXIT_ERROR, EXIT_OK, EXIT_PREEMPTED};
 use std::io::{self, IsTerminal, Read, Write};
 use std::time::Duration;
-use transport::{SshTarget, Target};
 
 /// Environment variable that supplies `peer send --from`.
 pub(crate) const PEER_NAME_ENV: &str = "LOOM_PEER_NAME";
@@ -145,7 +144,7 @@ fn run_inner(sub: PeerSubcommand, json: bool, env: &PeerEnv<'_>) -> CmdResult<i3
                 }
             };
             let (target, msg) = draft.finish(body);
-            let reply = transport::request(&target, &msg, Some(request_timeout(&target)))?;
+            let reply = transport::request(&target, &PEER, &msg, Some(request_timeout(&target)))?;
             handle_send_reply(reply, &draft_view(&to, &target, env), json)
         }
         PeerSubcommand::Recv {
@@ -155,7 +154,7 @@ fn run_inner(sub: PeerSubcommand, json: bool, env: &PeerEnv<'_>) -> CmdResult<i3
         } => {
             let (msg, deadline) = plan_recv(&name, wait, timeout_secs)?;
             let target = Target::Local;
-            let reply = transport::request(&target, &msg, deadline)?;
+            let reply = transport::request(&target, &PEER, &msg, deadline)?;
             handle_recv_reply(reply, &target, json)
         }
         PeerSubcommand::Ls { host } => {
@@ -165,6 +164,7 @@ fn run_inner(sub: PeerSubcommand, json: bool, env: &PeerEnv<'_>) -> CmdResult<i3
             let target = env.resolve(host.as_deref())?;
             let reply = transport::request(
                 &target,
+                &PEER,
                 &ClientMessage::PeerList,
                 Some(request_timeout(&target)),
             )?;
@@ -172,7 +172,7 @@ fn run_inner(sub: PeerSubcommand, json: bool, env: &PeerEnv<'_>) -> CmdResult<i3
         }
         PeerSubcommand::Log { address, limit } => {
             let (target, msg) = plan_log(env, address.as_deref(), limit)?;
-            let reply = transport::request(&target, &msg, Some(request_timeout(&target)))?;
+            let reply = transport::request(&target, &PEER, &msg, Some(request_timeout(&target)))?;
             handle_log_reply(reply, &target, json)
         }
     }

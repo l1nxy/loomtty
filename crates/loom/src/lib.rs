@@ -22,6 +22,8 @@ mod macos;
 mod peer;
 mod recent_hosts;
 mod remote_kcp;
+mod rpc;
+mod run;
 
 /// Headless entry points for tools and benchmarks that drive a remote
 /// connection with the real client code (e.g. `examples/remote_echo.rs`).
@@ -171,6 +173,17 @@ pub fn run(cli: CliCommand) -> Result<()> {
             // `peer` owns its exit status (3 = empty / timeout, 4 =
             // preempted), so it reports its own errors and exits here.
             std::process::exit(peer::run(subcommand, json, &config));
+        }
+        CliCommand::Run(args) => {
+            let mut config = LoomConfig::load()?;
+            sanitize_remote_hosts(&mut config);
+            // `run` exits with the command's own status (or 124-126).
+            std::process::exit(run::run(args, &config));
+        }
+        CliCommand::Runs { subcommand } => {
+            let mut config = LoomConfig::load()?;
+            sanitize_remote_hosts(&mut config);
+            std::process::exit(run::runs(subcommand, &config));
         }
         CliCommand::Delete { session_name } => {
             let dir = loom_protocol::transport::state_dir();
@@ -381,7 +394,7 @@ fn resolve_session_launch(cli: CliCommand) -> SessionLaunchChoice {
     match cli {
         CliCommand::Default => choose_default_session(),
         CliCommand::New => choose_new_session(),
-        CliCommand::Run { session_name } => SessionLaunchChoice {
+        CliCommand::OpenSession { session_name } => SessionLaunchChoice {
             session_name: validated_session_name(session_name),
             remembers_last_session: true,
         },
@@ -600,7 +613,7 @@ mod tests {
     #[test]
     fn run_launch_preserves_requested_name() {
         assert_eq!(
-            resolve_session_launch(CliCommand::Run {
+            resolve_session_launch(CliCommand::OpenSession {
                 session_name: "ops".into(),
             }),
             SessionLaunchChoice {

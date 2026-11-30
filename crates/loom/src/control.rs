@@ -588,7 +588,9 @@ pub fn session_exists_on_server(name: &str) -> bool {
 }
 
 /// Query the server for active (running) sessions, sorted by most recently used first.
-/// Returns an empty Vec if the server is unreachable.
+/// Ephemeral sessions (the one `loomtty run` uses) are left out: they are
+/// only ever attached explicitly. Returns an empty Vec if the server is
+/// unreachable.
 pub fn query_active_sessions() -> Vec<String> {
     use loom_protocol::transport;
     use std::io::{Read, Write};
@@ -681,7 +683,7 @@ pub fn query_active_sessions() -> Vec<String> {
         {
             return sessions
                 .into_iter()
-                .filter(|s| s.running)
+                .filter(|s| s.running && !s.ephemeral)
                 .map(|s| s.name)
                 .collect();
         }

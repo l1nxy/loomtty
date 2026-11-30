@@ -172,6 +172,7 @@ pub async fn prepare_daemon_with(
     server.pane_inset = (config.appearance.padding + config.appearance.border_width) * 2.0;
     server.idle_timeout = std::time::Duration::from_secs(config.server.idle_timeout_secs);
     server.session_config = config.session.clone();
+    server.peer.host = config.peer.host.clone();
     let shutdown = Arc::new(Notify::new());
     let input_notify = Arc::new(Notify::new());
 

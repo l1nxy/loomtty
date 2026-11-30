@@ -51,7 +51,12 @@ pub(crate) struct Server {
     /// UDP hub for KCP sessions (`[remote.kcp]`), if enabled. Held here so
     /// `graceful_shutdown` can close those sessions explicitly.
     pub(crate) kcp_hub: Option<std::sync::Arc<loom_kcp::UdpHub>>,
+    /// Peer mailboxes (`loomtty peer`): `[peer] host`, mail root and the
+    /// `recv --wait` table.
+    pub(crate) peer: peer::PeerState,
 }
+
+pub(crate) use peer::spawn_peer_wait_timer;
 
 const CONTROL_SESSION: &str = "__control__";
 
@@ -62,6 +67,14 @@ pub(crate) enum ServerResponse {
     SendFullPaneSync(u64, PreparedPaneSync),
     RemoveClient(u64),
     ShutdownServer,
+    /// Arm the server-side timeout of a `peer recv --wait` registration
+    /// (see [`spawn_peer_wait_timer`]). Only the connection reader loop,
+    /// which owns the shared state, can act on it.
+    StartPeerWaitTimer {
+        name: String,
+        token: u64,
+        deadline: tokio::time::Instant,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +105,17 @@ impl Server {
             pty_notify: None,
             pending_pane_waits: HashMap::new(),
             kcp_hub: None,
+            peer: peer::PeerState::new(loom_protocol::transport::mail_dir()),
         }
+    }
+
+    /// Remove a client from the server, releasing every `peer recv --wait`
+    /// it holds. Every path that drops a client goes through here.
+    /// Returns whether the client was connected.
+    pub(crate) fn remove_client(&mut self, client_id: u64) -> bool {
+        let removed = self.clients.remove(&client_id).is_some();
+        self.release_peer_waits(client_id);
+        removed
     }
 
     // ── Communication helpers ────────────────────────────────────────
@@ -151,10 +174,14 @@ impl Server {
                     self.send_full_pane_sync(cid, &sync);
                 }
                 ServerResponse::RemoveClient(cid) => {
-                    self.clients.remove(&cid);
+                    self.remove_client(cid);
                 }
                 ServerResponse::ShutdownServer => {
                     panic!("dispatch_responses cannot handle ShutdownServer");
+                }
+                ServerResponse::StartPeerWaitTimer { name, .. } => {
+                    // Peer requests only arrive on the connection path.
+                    log::warn!("peer: wait timer for {name:?} dropped outside a connection");
                 }
             }
         }
@@ -688,9 +715,12 @@ impl Server {
                     self.send_full_pane_sync(cid, &sync);
                 }
                 ServerResponse::RemoveClient(cid) => {
-                    self.clients.remove(&cid);
+                    self.remove_client(cid);
                 }
                 ServerResponse::ShutdownServer => {}
+                ServerResponse::StartPeerWaitTimer { name, .. } => {
+                    log::warn!("peer: wait timer for {name:?} dropped outside a connection");
+                }
             }
         }
     }

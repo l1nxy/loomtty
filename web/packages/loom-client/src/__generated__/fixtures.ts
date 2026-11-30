@@ -16,7 +16,7 @@ export interface Fixture<T> { name: string; hex: string; value: T; }
 export const WIRE_PROTOCOL_VERSION = 1;
 export const SERVER_HELLO_LEN = 8;
 /** Packed semver (major<<24 | minor<<16 | patch) of loom-protocol at codegen time. */
-export const LOOM_PKG_VERSION = 0x00010000;
+export const LOOM_PKG_VERSION = 0x00030000;
 
 export interface HelloFixture {
   name: string;
@@ -31,9 +31,9 @@ export interface HelloFixture {
 }
 
 export const HELLO_FIXTURES: HelloFixture[] = [
-  { name: "main", hex: "4c4f4f4d000001000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
-  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000100014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
-  { name: "fresh-fox-12", hex: "4c4f4f4d00000100010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
+  { name: "main", hex: "4c4f4f4d000003000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
+  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000300014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
+  { name: "fresh-fox-12", hex: "4c4f4f4d00000300010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
 ];
 
 export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
@@ -47,6 +47,10 @@ export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
   { name: "MouseInput (bool + bytes)", hex: "81aa4d6f757365496e7075749607000c05c304", value: { tag: "MouseInput", paneId: 7n, button: 0, col: 12, row: 5, pressed: true, modifiers: 4 } },
   { name: "Ping u64s", hex: "81a450696e679209cf00060a24181e4000", value: { tag: "Ping", seq: 9n, clientTimeUs: 1700000000000000n } },
   { name: "RunCommand (string + Option<string>)", hex: "81aa52756e436f6d6d616e6494a46d61696ea66c73202d6c61a72f686f6d652f75c2", value: { tag: "RunCommand", sessionName: "main", command: "ls -la", cwd: "/home/u", wait: false } },
+  { name: "PeerSend (reply, UTF-8 body)", hex: "81a85065657253656e6495a87265766965776572ab6c6170746f703a6d61696eae7265766965773a20666561742f78b823204e6f7465730a0a6c6f6f6b7320676f6f6420e29c930aad6b33663961322d7838316d7164", value: { tag: "PeerSend", to: "reviewer", from: "laptop:main", subject: "review: feat/x", body: "# Notes\n\nlooks good ✓\n", replyTo: "k3f9a2-x81mqd" } },
+  { name: "PeerRecv (wait + timeout)", hex: "81a8506565725265637693a46d61696ec3ce000927c0", value: { tag: "PeerRecv", name: "main", wait: true, timeoutMs: 600000n } },
+  { name: "PeerList (unit)", hex: "a8506565724c697374", value: { tag: "PeerList" } },
+  { name: "PeerLog (all mailboxes)", hex: "81a7506565724c6f6792c014", value: { tag: "PeerLog", name: null, limit: 20 } },
 ];
 
 export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
@@ -73,4 +77,27 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
               }],
               activeWorkspaceIdx: 0n,
             }, paneIds: [1n, 2n] } },
+  { name: "PeerSendResult queued (struct variant)", hex: "81ae5065657253656e64526573756c7493ad6b33663961322d7838316d7164a66b336639613281a65175657565649202cf0000019ad3eb6b39", value: { tag: "PeerSendResult", id: "k3f9a2-x81mqd", thread: "k3f9a2", status: { tag: "Queued", unread: 2, lastSeenMs: 1764492012345n } } },
+  { name: "PeerSendResult delivered (unit variant)", hex: "81ae5065657253656e64526573756c7493ad6b33663961322d7838316d7164a66b3366396132a944656c697665726564", value: { tag: "PeerSendResult", id: "k3f9a2-x81mqd", thread: "k3f9a2", status: { tag: "Delivered" } } },
+  { name: "PeerMessages batch", hex: "81ac506565724d6573736167657393919aad6b33663961322d7838316d7164a66b3366396132ae776f726b70633a6275696c646572a46d61696eac6275696c6420726573756c74c0cf0000019ad3eb6b39cf0000019ad3eb6b70d9392f73746174652f6c6f6f6d2f6d61696c2f6d61696e2f7365656e2f313736343439323031323334352d6b33663961322d7838316d71642e6d64a36f6b0a00a84d65737361676573", value: { tag: "PeerMessages", messages: [{
+              id: "k3f9a2-x81mqd",
+              thread: "k3f9a2",
+              from: "workpc:builder",
+              to: "main",
+              subject: "build result",
+              replyTo: null,
+              sentMs: 1764492012345n,
+              deliveredMs: 1764492012400n,
+              path: "/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md",
+              body: "ok\n",
+            }], remaining: 0, reason: { tag: "Messages" } } },
+  { name: "PeerMessages preempted (empty)", hex: "81ac506565724d65737361676573939003a9507265656d70746564", value: { tag: "PeerMessages", messages: [], remaining: 3, reason: { tag: "Preempted" } } },
+  { name: "PeerListReply", hex: "81ad506565724c6973745265706c7992a66c6170746f709294a46d61696ec300cf0000019ad3eb6b3994a87265766965776572c201c0", value: { tag: "PeerListReply", host: "laptop", peers: [
+              { name: "main", waiting: true, unread: 0, lastSeenMs: 1764492012345n },
+              { name: "reviewer", waiting: false, unread: 1, lastSeenMs: null },
+            ] } },
+  { name: "PeerLogReply", hex: "81ac506565724c6f675265706c79919299ad6b33663961322d7838316d7164a66b3366396132a46d61696ea87265766965776572ad706c6561736520726576696577cf0000019ad3eb6b39cf0000019ad3eb6b70a452656164d93d2f73746174652f6c6f6f6d2f6d61696c2f72657669657765722f7365656e2f313736343439323031323334352d6b33663961322d7838316d71642e6d6499ad6b33663961322d703071317232a66b3366396132a87265766965776572a46d61696eb172653a20706c6561736520726576696577cf0000019ad3ecbdb8c0a6517565756564d9382f73746174652f6c6f6f6d2f6d61696c2f6d61696e2f6e65772f313736343439323039393030302d6b33663961322d7030713172322e6d64", value: { tag: "PeerLogReply", entries: [
+              { id: "k3f9a2-x81mqd", thread: "k3f9a2", from: "main", to: "reviewer", subject: "please review", sentMs: 1764492012345n, deliveredMs: 1764492012400n, state: { tag: "Read" }, path: "/state/loom/mail/reviewer/seen/1764492012345-k3f9a2-x81mqd.md" },
+              { id: "k3f9a2-p0q1r2", thread: "k3f9a2", from: "reviewer", to: "main", subject: "re: please review", sentMs: 1764492099000n, deliveredMs: null, state: { tag: "Queued" }, path: "/state/loom/mail/main/new/1764492099000-k3f9a2-p0q1r2.md" },
+            ] } },
 ];

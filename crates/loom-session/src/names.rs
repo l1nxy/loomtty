@@ -62,41 +62,63 @@ pub fn unique_name(existing: &[String]) -> String {
 
 /// Validate a session name. Only allows [a-z0-9][a-z0-9\-]*, max 64 chars.
 pub fn validate_name(name: &str) -> Result<(), String> {
-    validate_not_empty(name)?;
-    validate_length(name)?;
-    validate_first_char(name)?;
-    validate_characters(name)
+    validate_name_as(name, "session name")
+}
+
+/// Validate a peer mailbox name or peer host name: the session-name rule
+/// plus no Windows reserved device name (`con`, `prn`, `aux`, `nul`,
+/// `com0`–`com9`, `lpt0`–`lpt9`), since the name becomes a directory.
+pub fn validate_peer_name(name: &str) -> Result<(), String> {
+    validate_name_as(name, "peer name")?;
+    validate_not_reserved(name)
+}
+
+fn validate_name_as(name: &str, kind: &str) -> Result<(), String> {
+    validate_not_empty(name, kind)?;
+    validate_length(name, kind)?;
+    validate_first_char(name, kind)?;
+    validate_characters(name, kind)
 }
 
 fn name_exists(existing: &[String], candidate: &str) -> bool {
     existing.iter().any(|name| name == candidate)
 }
 
-fn validate_not_empty(name: &str) -> Result<(), String> {
+fn validate_not_empty(name: &str, kind: &str) -> Result<(), String> {
     (!name.is_empty())
         .then_some(())
-        .ok_or_else(|| "session name cannot be empty".to_string())
+        .ok_or_else(|| format!("{kind} cannot be empty"))
 }
 
-fn validate_length(name: &str) -> Result<(), String> {
+fn validate_length(name: &str, kind: &str) -> Result<(), String> {
     (name.len() <= 64)
         .then_some(())
-        .ok_or_else(|| "session name too long (max 64 chars)".to_string())
+        .ok_or_else(|| format!("{kind} too long (max 64 chars)"))
 }
 
-fn validate_first_char(name: &str) -> Result<(), String> {
+fn validate_first_char(name: &str, kind: &str) -> Result<(), String> {
     (!name.starts_with('-'))
         .then_some(())
-        .ok_or_else(|| "session name cannot start with '-'".to_string())
+        .ok_or_else(|| format!("{kind} cannot start with '-'"))
 }
 
-fn validate_characters(name: &str) -> Result<(), String> {
+fn validate_characters(name: &str, kind: &str) -> Result<(), String> {
     name.chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         .then_some(())
-        .ok_or_else(|| {
-            "session name can only contain lowercase letters, digits, and hyphens".to_string()
-        })
+        .ok_or_else(|| format!("{kind} can only contain lowercase letters, digits, and hyphens"))
+}
+
+/// Reject Windows reserved device names. Callers have already limited the
+/// name to `[a-z0-9-]`, so no extension or case variant can slip past.
+fn validate_not_reserved(name: &str) -> Result<(), String> {
+    let reserved = matches!(name, "con" | "prn" | "aux" | "nul")
+        || ((name.starts_with("com") || name.starts_with("lpt"))
+            && name.len() == 4
+            && name.as_bytes()[3].is_ascii_digit());
+    (!reserved)
+        .then_some(())
+        .ok_or_else(|| format!("peer name {name:?} is reserved on Windows"))
 }
 
 #[cfg(test)]
@@ -139,5 +161,64 @@ mod tests {
         assert!(validate_name("dev-2").is_ok());
         assert!(validate_name("swift-owl").is_ok());
         assert!(validate_name("a").is_ok());
+    }
+
+    #[test]
+    fn session_name_errors_keep_their_wording() {
+        assert_eq!(
+            validate_name("").unwrap_err(),
+            "session name cannot be empty"
+        );
+        assert_eq!(
+            validate_name("A").unwrap_err(),
+            "session name can only contain lowercase letters, digits, and hyphens"
+        );
+    }
+
+    #[test]
+    fn peer_name_follows_session_rule() {
+        let max = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        for good in [
+            "main",
+            "reviewer-2",
+            "a",
+            "0",
+            max.as_str(),
+            "con-1",
+            "com10",
+        ] {
+            assert!(validate_peer_name(good).is_ok(), "{good:?} should be valid");
+        }
+        for bad in [
+            "",
+            "-x",
+            "Main",
+            "a b",
+            "a:b",
+            "a/b",
+            "a\\b",
+            "a.b",
+            "a\n",
+            "é",
+            "名字",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_peer_name(bad).is_err(),
+                "{bad:?} should be invalid"
+            );
+        }
+        assert!(validate_peer_name("").unwrap_err().starts_with("peer name"));
+    }
+
+    #[test]
+    fn peer_name_rejects_windows_reserved_names() {
+        for name in ["con", "prn", "aux", "nul", "com0", "com9", "lpt0", "lpt9"] {
+            let err = validate_peer_name(name).unwrap_err();
+            assert!(err.contains("reserved"), "{name}: {err}");
+            // Session names are not restricted by this rule.
+            assert!(validate_name(name).is_ok());
+        }
     }
 }

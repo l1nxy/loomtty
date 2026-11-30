@@ -70,7 +70,11 @@ export type ClientMessage =
   | { tag: "ListPrompts"; sessionName: string; paneId: bigint }
   | { tag: "JumpToPrompt"; sessionName: string; paneId: bigint; fromOffset: number; direction: number }
   | { tag: "CreatePaneAt"; paneId: bigint; below: boolean; requestId: bigint }
-  | { tag: "FlowAck"; received: bigint };
+  | { tag: "FlowAck"; received: bigint }
+  | { tag: "PeerSend"; to: string; from: string; subject: string; body: string; replyTo: (string | null) }
+  | { tag: "PeerRecv"; name: string; wait: boolean; timeoutMs: (bigint | null) }
+  | { tag: "PeerList" }
+  | { tag: "PeerLog"; name: (string | null); limit: number };
 
 export interface ColumnState {
   tiles: (TileState)[];
@@ -99,6 +103,53 @@ export interface PaneDetailInfo {
   columnIdx: bigint;
   tileIdx: bigint;
 }
+
+export type PeerDelivery =
+  | { tag: "Delivered" }
+  | { tag: "Queued"; unread: number; lastSeenMs: (bigint | null) };
+
+export interface PeerInfo {
+  name: string;
+  waiting: boolean;
+  unread: number;
+  lastSeenMs: (bigint | null);
+}
+
+export interface PeerLogEntry {
+  id: string;
+  thread: string;
+  from: string;
+  to: string;
+  subject: string;
+  sentMs: bigint;
+  deliveredMs: (bigint | null);
+  state: PeerMsgState;
+  path: string;
+}
+
+export interface PeerMessage {
+  id: string;
+  thread: string;
+  from: string;
+  to: string;
+  subject: string;
+  replyTo: (string | null);
+  sentMs: bigint;
+  deliveredMs: bigint;
+  path: string;
+  body: string;
+}
+
+export type PeerMsgState =
+  | { tag: "Queued" }
+  | { tag: "Delivered" }
+  | { tag: "Read" };
+
+export type PeerRecvReason =
+  | { tag: "Messages" }
+  | { tag: "Empty" }
+  | { tag: "Timeout" }
+  | { tag: "Preempted" };
 
 export interface PromptMarkInfo {
   promptLine: bigint;
@@ -137,7 +188,11 @@ export type ServerMessage =
   | { tag: "PaneCapture"; sessionName: string; paneId: bigint; text: string; truncated: boolean }
   | { tag: "PromptListReply"; sessionName: string; paneId: bigint; marks: (PromptMarkInfo)[] }
   | { tag: "SetScrollOffset"; paneId: bigint; offset: number }
-  | { tag: "PaneCreationResult"; requestId: bigint; paneId: (bigint | null); error: (string | null) };
+  | { tag: "PaneCreationResult"; requestId: bigint; paneId: (bigint | null); error: (string | null) }
+  | { tag: "PeerSendResult"; id: string; thread: string; status: PeerDelivery }
+  | { tag: "PeerMessages"; messages: (PeerMessage)[]; remaining: number; reason: PeerRecvReason }
+  | { tag: "PeerListReply"; host: string; peers: (PeerInfo)[] }
+  | { tag: "PeerLogReply"; entries: (PeerLogEntry)[] };
 
 export interface SessionDetailInfo {
   name: string;

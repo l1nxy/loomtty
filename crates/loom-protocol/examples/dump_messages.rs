@@ -36,10 +36,10 @@ fn main() {
 
     let mut tracer = Tracer::new(TracerConfig::default());
     // The top-level message enums pull in every nested struct they
-    // reference. The two free-floating unit-only enums
-    // (`BounceDirection`, `ImageDisplayMode`) appear inside variants
-    // but `trace_simple_type<ServerMessage>` only discovers them
-    // one variant at a time, so explicitly trace them to satisfy
+    // reference. Nested enums (`BounceDirection`, `ImageDisplayMode`,
+    // the `Peer*` state enums) appear inside variants but
+    // `trace_simple_type<ServerMessage>` only discovers them one
+    // variant at a time, so explicitly trace them to satisfy
     // `Tracer::registry()`'s completeness check.
     tracer
         .trace_simple_type::<ClientMessage>()
@@ -53,6 +53,15 @@ fn main() {
     tracer
         .trace_simple_type::<ImageDisplayMode>()
         .expect("trace ImageDisplayMode");
+    tracer
+        .trace_simple_type::<PeerDelivery>()
+        .expect("trace PeerDelivery");
+    tracer
+        .trace_simple_type::<PeerRecvReason>()
+        .expect("trace PeerRecvReason");
+    tracer
+        .trace_simple_type::<PeerMsgState>()
+        .expect("trace PeerMsgState");
     let registry = tracer.registry().expect("registry complete");
 
     let payload = match which.as_str() {
@@ -510,6 +519,39 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
             },
             r#"{ tag: "RunCommand", sessionName: "main", command: "ls -la", cwd: "/home/u", wait: false }"#,
         ),
+        (
+            "PeerSend (reply, UTF-8 body)",
+            ClientMessage::PeerSend {
+                to: "reviewer".into(),
+                from: "laptop:main".into(),
+                subject: "review: feat/x".into(),
+                body: "# Notes\n\nlooks good ✓\n".into(),
+                reply_to: Some("k3f9a2-x81mqd".into()),
+            },
+            r##"{ tag: "PeerSend", to: "reviewer", from: "laptop:main", subject: "review: feat/x", body: "# Notes\n\nlooks good ✓\n", replyTo: "k3f9a2-x81mqd" }"##,
+        ),
+        (
+            "PeerRecv (wait + timeout)",
+            ClientMessage::PeerRecv {
+                name: "main".into(),
+                wait: true,
+                timeout_ms: Some(600_000),
+            },
+            r#"{ tag: "PeerRecv", name: "main", wait: true, timeoutMs: 600000n }"#,
+        ),
+        (
+            "PeerList (unit)",
+            ClientMessage::PeerList,
+            r#"{ tag: "PeerList" }"#,
+        ),
+        (
+            "PeerLog (all mailboxes)",
+            ClientMessage::PeerLog {
+                name: None,
+                limit: 20,
+            },
+            r#"{ tag: "PeerLog", name: null, limit: 20 }"#,
+        ),
     ];
 
     cases
@@ -626,6 +668,125 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
               }],
               activeWorkspaceIdx: 0n,
             }, paneIds: [1n, 2n] }"#,
+        ),
+        (
+            "PeerSendResult queued (struct variant)",
+            ServerMessage::PeerSendResult {
+                id: "k3f9a2-x81mqd".into(),
+                thread: "k3f9a2".into(),
+                status: PeerDelivery::Queued {
+                    unread: 2,
+                    last_seen_ms: Some(1_764_492_012_345),
+                },
+            },
+            r#"{ tag: "PeerSendResult", id: "k3f9a2-x81mqd", thread: "k3f9a2", status: { tag: "Queued", unread: 2, lastSeenMs: 1764492012345n } }"#,
+        ),
+        (
+            "PeerSendResult delivered (unit variant)",
+            ServerMessage::PeerSendResult {
+                id: "k3f9a2-x81mqd".into(),
+                thread: "k3f9a2".into(),
+                status: PeerDelivery::Delivered,
+            },
+            r#"{ tag: "PeerSendResult", id: "k3f9a2-x81mqd", thread: "k3f9a2", status: { tag: "Delivered" } }"#,
+        ),
+        (
+            "PeerMessages batch",
+            ServerMessage::PeerMessages {
+                messages: vec![PeerMessage {
+                    id: "k3f9a2-x81mqd".into(),
+                    thread: "k3f9a2".into(),
+                    from: "workpc:builder".into(),
+                    to: "main".into(),
+                    subject: "build result".into(),
+                    reply_to: None,
+                    sent_ms: 1_764_492_012_345,
+                    delivered_ms: 1_764_492_012_400,
+                    path: "/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md".into(),
+                    body: "ok\n".into(),
+                }],
+                remaining: 0,
+                reason: PeerRecvReason::Messages,
+            },
+            r#"{ tag: "PeerMessages", messages: [{
+              id: "k3f9a2-x81mqd",
+              thread: "k3f9a2",
+              from: "workpc:builder",
+              to: "main",
+              subject: "build result",
+              replyTo: null,
+              sentMs: 1764492012345n,
+              deliveredMs: 1764492012400n,
+              path: "/state/loom/mail/main/seen/1764492012345-k3f9a2-x81mqd.md",
+              body: "ok\n",
+            }], remaining: 0, reason: { tag: "Messages" } }"#,
+        ),
+        (
+            "PeerMessages preempted (empty)",
+            ServerMessage::PeerMessages {
+                messages: vec![],
+                remaining: 3,
+                reason: PeerRecvReason::Preempted,
+            },
+            r#"{ tag: "PeerMessages", messages: [], remaining: 3, reason: { tag: "Preempted" } }"#,
+        ),
+        (
+            "PeerListReply",
+            ServerMessage::PeerListReply {
+                host: "laptop".into(),
+                peers: vec![
+                    PeerInfo {
+                        name: "main".into(),
+                        waiting: true,
+                        unread: 0,
+                        last_seen_ms: Some(1_764_492_012_345),
+                    },
+                    PeerInfo {
+                        name: "reviewer".into(),
+                        waiting: false,
+                        unread: 1,
+                        last_seen_ms: None,
+                    },
+                ],
+            },
+            r#"{ tag: "PeerListReply", host: "laptop", peers: [
+              { name: "main", waiting: true, unread: 0, lastSeenMs: 1764492012345n },
+              { name: "reviewer", waiting: false, unread: 1, lastSeenMs: null },
+            ] }"#,
+        ),
+        (
+            "PeerLogReply",
+            ServerMessage::PeerLogReply {
+                entries: vec![
+                    PeerLogEntry {
+                        id: "k3f9a2-x81mqd".into(),
+                        thread: "k3f9a2".into(),
+                        from: "main".into(),
+                        to: "reviewer".into(),
+                        subject: "please review".into(),
+                        sent_ms: 1_764_492_012_345,
+                        delivered_ms: Some(1_764_492_012_400),
+                        state: PeerMsgState::Read,
+                        path: "/state/loom/mail/reviewer/seen/1764492012345-k3f9a2-x81mqd.md"
+                            .into(),
+                    },
+                    PeerLogEntry {
+                        id: "k3f9a2-p0q1r2".into(),
+                        thread: "k3f9a2".into(),
+                        from: "reviewer".into(),
+                        to: "main".into(),
+                        subject: "re: please review".into(),
+                        sent_ms: 1_764_492_099_000,
+                        delivered_ms: None,
+                        state: PeerMsgState::Queued,
+                        path: "/state/loom/mail/main/new/1764492099000-k3f9a2-p0q1r2.md".into(),
+                    },
+                ],
+            },
+            r#"{ tag: "PeerLogReply", entries: [
+              { id: "k3f9a2-x81mqd", thread: "k3f9a2", from: "main", to: "reviewer", subject: "please review", sentMs: 1764492012345n, deliveredMs: 1764492012400n, state: { tag: "Read" }, path: "/state/loom/mail/reviewer/seen/1764492012345-k3f9a2-x81mqd.md" },
+              { id: "k3f9a2-p0q1r2", thread: "k3f9a2", from: "reviewer", to: "main", subject: "re: please review", sentMs: 1764492099000n, deliveredMs: null, state: { tag: "Queued" }, path: "/state/loom/mail/main/new/1764492099000-k3f9a2-p0q1r2.md" },
+            ] }"#,
         ),
     ];
     cases

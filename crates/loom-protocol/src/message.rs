@@ -552,6 +552,40 @@ pub enum ClientMessage {
     FlowAck {
         received: u64,
     },
+    /// Peer mailbox: queue a message for mailbox `to` on this server, or
+    /// hand it straight to that mailbox's waiting `PeerRecv`. Answered
+    /// with [`ServerMessage::PeerSendResult`] or `Error`.
+    ///
+    /// `to` is a bare mailbox name on the receiving server; `from` is the
+    /// sender's address, `"name"` or `"host:name"`. `reply_to` names the
+    /// message id being answered; its thread part becomes the new
+    /// message's thread. `None` starts a new thread.
+    PeerSend {
+        to: String,
+        from: String,
+        subject: String,
+        body: String,
+        reply_to: Option<String>,
+    },
+    /// Peer mailbox: take queued messages for mailbox `name`. With `wait`,
+    /// an empty mailbox parks the request until a message arrives, the
+    /// server-side `timeout_ms` expires, or a newer waiter for the same
+    /// name preempts it. Answered with [`ServerMessage::PeerMessages`].
+    PeerRecv {
+        name: String,
+        wait: bool,
+        timeout_ms: Option<u64>,
+    },
+    /// Peer mailbox: list the mailboxes on this server. Answered with
+    /// [`ServerMessage::PeerListReply`].
+    PeerList,
+    /// Peer mailbox: message history of mailbox `name` (`None` = every
+    /// mailbox on this server, merged), newest `limit` entries. Answered
+    /// with [`ServerMessage::PeerLogReply`].
+    PeerLog {
+        name: Option<String>,
+        limit: u32,
+    },
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).
@@ -686,6 +720,121 @@ pub enum ServerMessage {
         pane_id: Option<u64>,
         error: Option<String>,
     },
+    /// Reply to [`ClientMessage::PeerSend`]: the id and thread the server
+    /// gave the message, and whether a waiting receiver got it.
+    PeerSendResult {
+        id: String,
+        thread: String,
+        status: PeerDelivery,
+    },
+    /// Reply to [`ClientMessage::PeerRecv`]. `messages` are in arrival
+    /// order and already moved to the mailbox's `seen/` directory;
+    /// `remaining` counts the messages still queued after this batch.
+    /// `reason` tells the receiver why the call returned.
+    PeerMessages {
+        messages: Vec<PeerMessage>,
+        remaining: u32,
+        reason: PeerRecvReason,
+    },
+    /// Reply to [`ClientMessage::PeerList`]. `host` is the server's
+    /// `[peer] host` (empty when unset).
+    PeerListReply { host: String, peers: Vec<PeerInfo> },
+    /// Reply to [`ClientMessage::PeerLog`], oldest first.
+    PeerLogReply { entries: Vec<PeerLogEntry> },
+}
+
+/// Outcome of a [`ClientMessage::PeerSend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerDelivery {
+    /// A `PeerRecv` was waiting on the mailbox and the message went to it.
+    Delivered,
+    /// Nobody was waiting; the message is stored for the next `PeerRecv`.
+    /// `unread` counts the queued messages including this one.
+    /// `last_seen_ms` is when the mailbox owner was last active (Unix
+    /// milliseconds); `None` if the mailbox has never been used.
+    Queued {
+        unread: u32,
+        last_seen_ms: Option<u64>,
+    },
+}
+
+/// Why a [`ServerMessage::PeerMessages`] reply was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerRecvReason {
+    /// `messages` holds at least one message.
+    Messages,
+    /// The mailbox was empty and the request did not wait.
+    Empty,
+    /// The request waited for its `timeout_ms` without a message.
+    Timeout,
+    /// A newer waiting `PeerRecv` for the same mailbox took over.
+    Preempted,
+}
+
+/// Lifecycle state of a mailbox message, as shown by `PeerLog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerMsgState {
+    /// Waiting in the mailbox's `new/` directory.
+    Queued,
+    /// Handed to a `PeerRecv`; the owner has not been active since.
+    Delivered,
+    /// Delivered, and the owner has been active since.
+    Read,
+}
+
+/// One message handed out by [`ServerMessage::PeerMessages`].
+///
+/// **Wire-format invariant.** Positional msgpack array: only ever append
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMessage {
+    /// `<thread>-<random>`, see `loom_session::peer`.
+    pub id: String,
+    pub thread: String,
+    /// Sender address, `"name"` or `"host:name"`.
+    pub from: String,
+    /// Receiving mailbox name.
+    pub to: String,
+    pub subject: String,
+    /// Id of the message this one answers.
+    pub reply_to: Option<String>,
+    /// Unix milliseconds when the server accepted the message.
+    pub sent_ms: u64,
+    /// Unix milliseconds when the server handed it out.
+    pub delivered_ms: u64,
+    /// Absolute path of the stored message file (in `seen/`) on the
+    /// server's machine.
+    pub path: String,
+    /// UTF-8 message body.
+    pub body: String,
+}
+
+/// One mailbox in [`ServerMessage::PeerListReply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub name: String,
+    /// A `PeerRecv` with `wait` is parked on this mailbox.
+    pub waiting: bool,
+    /// Messages queued in `new/`.
+    pub unread: u32,
+    /// Unix milliseconds of the owner's last activity; `None` if never.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// One message in [`ServerMessage::PeerLogReply`] (no body).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerLogEntry {
+    pub id: String,
+    pub thread: String,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub sent_ms: u64,
+    /// `None` while the message is still queued.
+    pub delivered_ms: Option<u64>,
+    pub state: PeerMsgState,
+    /// Absolute path of the message file on the server's machine.
+    pub path: String,
 }
 
 /// Direction of the edge bounce.

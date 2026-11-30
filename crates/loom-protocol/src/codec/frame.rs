@@ -99,7 +99,24 @@ pub async fn encode_client_msg<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let payload =
         rmp_serde::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    check_control_len(&payload)?;
     write_frame(writer, TAG_CLIENT_MSG, &payload).await
+}
+
+/// Refuse to send a control frame the receiver would reject (and drop
+/// the connection over).
+fn check_control_len(payload: &[u8]) -> io::Result<()> {
+    if payload.len() <= MAX_CONTROL_FRAME_LEN as usize {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "control message too large: {} bytes, limit {MAX_CONTROL_FRAME_LEN}",
+                payload.len()
+            ),
+        ))
+    }
 }
 
 // ─── Encode / decode ServerMessage (msgpack) ────────────────────────
@@ -110,19 +127,43 @@ pub async fn encode_server_msg<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let payload =
         rmp_serde::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    check_control_len(&payload)?;
     write_frame(writer, TAG_SERVER_MSG, &payload).await
 }
 
+/// [`check_control_len`] for the infallible framing helpers: logs and
+/// returns `false` for an oversized payload.
+fn control_payload_fits(payload: &[u8]) -> bool {
+    match check_control_len(payload) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("dropping server message: {e}");
+            false
+        }
+    }
+}
+
+/// Frame a control message. Returns `None` when it cannot be encoded or
+/// its payload exceeds [`MAX_CONTROL_FRAME_LEN`].
 pub fn frame_server_msg(msg: &ServerMessage) -> Option<Vec<u8>> {
     let payload = rmp_serde::to_vec(msg).ok()?;
+    if !control_payload_fits(&payload) {
+        return None;
+    }
     build_frame(TAG_SERVER_MSG, &payload).ok()
 }
 
+/// Frame a control message into `buf`. Returns `false` (leaving `buf`
+/// untouched) when it cannot be encoded or its payload exceeds
+/// [`MAX_CONTROL_FRAME_LEN`].
 pub fn frame_server_msg_into(buf: &mut Vec<u8>, msg: &ServerMessage) -> bool {
     let payload = match rmp_serde::to_vec(msg) {
         Ok(p) => p,
         Err(_) => return false,
     };
+    if !control_payload_fits(&payload) {
+        return false;
+    }
     let payload_len = match frame_len_u32(&payload) {
         Ok(len) => len,
         Err(_) => return false,

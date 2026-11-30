@@ -2,6 +2,7 @@ use loom_protocol::codec::PreparedPaneSync;
 mod input;
 mod ipc;
 mod layout;
+mod peer;
 mod restore;
 mod session_mgmt;
 mod template;
@@ -561,6 +562,14 @@ impl Server {
             | ClientMessage::ListPrompts { .. }
             | ClientMessage::JumpToPrompt { .. } => {
                 self.handle_ipc(msg, client_id, &mut responses);
+            }
+
+            // Peer mailboxes (from `loomtty peer` control clients)
+            ClientMessage::PeerSend { .. }
+            | ClientMessage::PeerRecv { .. }
+            | ClientMessage::PeerList
+            | ClientMessage::PeerLog { .. } => {
+                self.handle_peer(msg, client_id, &mut responses);
             }
 
             // Templates

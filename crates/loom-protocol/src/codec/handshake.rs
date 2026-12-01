@@ -17,6 +17,9 @@ pub const fn pack_version(major: u8, minor: u8, patch: u16) -> u32 {
 /// Oldest server package version that understands the `Peer*` messages.
 pub const MIN_PEER_VERSION: u32 = pack_version(0, 3, 0);
 
+/// Oldest server package version that understands the `Run*` messages.
+pub const MIN_RUN_VERSION: u32 = pack_version(0, 4, 0);
+
 pub(super) fn parse_pkg_version() -> u32 {
     let v = env!("CARGO_PKG_VERSION");
     let parts: Vec<&str> = v.split('.').collect();
@@ -145,10 +148,22 @@ pub fn build_client_hello(hello: &ClientHello) -> io::Result<Vec<u8>> {
 pub async fn read_client_hello<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<(VersionCompat, ClientHello)> {
+    read_client_hello_version(reader)
+        .await
+        .map(|(compat, hello, _)| (compat, hello))
+}
+
+/// Like [`read_client_hello`], but also returns the client's packed
+/// package version (see [`pack_version`]), so the server can keep to what
+/// that client decodes.
+pub async fn read_client_hello_version<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<(VersionCompat, ClientHello, u32)> {
     let header = read_client_hello_header(reader).await?;
     let compat = check_version(header.peer_version)?;
     let rest = read_client_hello_body(reader, header.session_name_len).await?;
-    decode_client_hello_parts(header.session_name_len, &rest).map(|hello| (compat, hello))
+    decode_client_hello_parts(header.session_name_len, &rest)
+        .map(|hello| (compat, hello, header.peer_version))
 }
 
 async fn read_client_hello_header<R: AsyncRead + Unpin>(

@@ -12,6 +12,8 @@ loomtty <COMMAND> [ARGS]   # run a subcommand
 
 Running `loomtty` with no arguments attaches to the last session, or creates one
 if none exists. A bare positional argument is treated as a session name.
+A session whose name is also a subcommand (`run`, `runs`, `new`, ...) is
+opened with `loomtty attach <name>`.
 
 ## Sessions
 
@@ -253,6 +255,162 @@ reported as such). Cross-machine requests go through
 `ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh must log in without a
 prompt (keys or an agent).
 
+## Running commands
+
+### `loomtty run`
+
+Run a command in a real pane on this machine or on saved
+`[[remote.hosts]]` machines, wait for it to end, and print its output. See
+[Running Commands](/guide/run) for the model.
+
+```bash
+loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
+            [--allow-large] [--cwd DIR] [--env K=V]... [--session NAME]
+            [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
+            -- PROGRAM [ARG...]
+```
+
+Everything after `--` is the program and its arguments, passed as they are:
+there is no shell in between, so quotes, `&`, `|` and `*` reach the program
+literally. For a pipeline or `&&`, run a shell explicitly
+(`-- sh -c 'make && make test'`, `-- pwsh -c '...'`). On Windows a `.cmd` or
+`.bat` file is refused: run it as `-- cmd /c build.cmd`.
+
+| Flag | Default | Description |
+| ---- | ------- | ----------- |
+| `--on <hosts>` | `local` | Comma-separated `[[remote.hosts]]` names; `local` is this machine. Several hosts run in parallel, one connection each. |
+| `--tree` | off | Send this repository's working tree as a snapshot commit and run in a per-tree build directory on each host (see below). Not available for `local`. |
+| `--name <tree>` | current branch | With `--tree`: the tree name. The default is the branch name with `/` replaced by `-` (`detached` on a detached HEAD). It must match `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, contain no `..`, not end in `.` or `.lock`, and not be a Windows device name; a branch that gives an invalid name needs `--name`. |
+| `--repo <name>` | repository directory name | With `--tree`: which `[remote.hosts.repos.<name>]` entry to use. |
+| `--allow-large` | off | With `--tree`: also send untracked files over 50 MiB. |
+| `--cwd <dir>` | see description | Working directory. Without `--tree`: an existing directory on the host (default: the current directory for `local`, the server's choice elsewhere); a missing directory fails the start. With `--tree`: a relative path inside the build directory, no `..` (default: the current directory's path relative to the repository root). |
+| `--env K=V` | — | An environment variable for the command; repeatable. With `--tree` the host's `repos.<name>.env` comes first, then these. |
+| `--session <name>` | `[run] session` (`jobs`) | The session the pane opens in. A session other than the default must already exist. |
+| `--timeout <secs>` | none | Stop the command (its whole process tree) after this many seconds: 1 to 604800 (one week). |
+| `--no-wait` | off | Print each host's run address (`HOST:ID`, or `ID` for this machine) and return as soon as the runs started. |
+| `--tail <lines>` | `200` | Lines of output to print per host. `0` prints none. |
+| `--all` | off | Print the whole output. |
+| `--json` | off | Print one JSON array instead of text (see below). |
+
+**While it runs.** As soon as a host has started the run, a line
+`[HOST] started ID` goes to stderr. Ctrl+C only disconnects: the command
+keeps running, and loomtty prints how to pick it up again:
+
+```text
+[build] interrupted; the run goes on. To read or stop it:
+  loomtty runs log build:k3f9a2b8c1d0
+  loomtty runs stop build:k3f9a2b8c1d0
+```
+
+The same lines are printed when the connection drops after the start.
+
+**Output.** After every host has finished, one block per host, in `--on`
+order:
+
+```text
+=== [build] k3f9a2b8c1d0 exit 0, 42.1s, 1234 lines (last 200 shown; all: loomtty runs log build:k3f9a2b8c1d0 --all)
+...output...
+=== [build] end
+```
+
+The header names the result: `exit N`, `timed out`, `stopped`, `pane closed`,
+`failed to start`, `tree checkout failed` or `lost in a server restart`, and
+for anything but a normal exit the server's message after a `:`. A run the
+server refused before it got an id reads `=== [HOST] failed to start: ...`; a
+host loomtty could not reach (or deliver the tree to) reads
+`=== [HOST] error: ...`. `log truncated` in the header means the log hit its
+64 MiB cap or lost lines. With `--tree`, files the command changed in the
+build directory are listed after the output.
+
+The output is the text the pane showed: escape sequences, progress bars and
+tabs already processed by the terminal, wrapped lines joined. It stays on the
+host for 7 days (`[run] keep_days`).
+
+**Exit status**
+
+| Code | Meaning |
+| ---- | ------- |
+| the command's code | One host: the command's own exit code. Several hosts: `0` if all exited `0`, else the first non-zero code in `--on` order (using the codes below for hosts that did not exit normally). |
+| `124` | The command timed out. |
+| `125` | loomtty failed: no connection, server too old, tree not delivered or not checked out, stopped with `runs stop`, pane closed, server restarted, or interrupted with Ctrl+C. |
+| `126` | The program could not be started (not found, not executable, missing working directory, `.cmd`/`.bat`/`.ps1`). |
+| `2` | Invalid command-line usage. |
+
+The code is derived from the end reason the server reports, so a command that
+itself exits with `125` still shows `"reason": "exited"` in `--json`.
+
+**JSON output.** An array with one object per host, in `--on` order:
+
+| Field | Description |
+| ----- | ----------- |
+| `host` | The `--on` name (`local` for this machine). |
+| `id` | The run id, or `null` if the run never got one. |
+| `state` | `preparing`, `running`, `draining`, `finishing` or `finished`; `null` when loomtty has no result (`--no-wait`, or the connection failed). |
+| `reason` | `exited`, `timed_out`, `stopped`, `pane_closed`, `start_failed`, `tree_failed` or `server_restarted`; `null` as for `state`. |
+| `exit_code` | The command's exit code, or `null`. |
+| `duration_ms` | Run time in milliseconds, or `null`. |
+| `output_lines`, `output_bytes` | Size of the whole log (`null` without a result). |
+| `truncated` | The log hit its cap or lost lines. |
+| `message` | Why a start, checkout, connection or output read failed (empty otherwise). |
+| `changed_files` | `--tree`: files the command changed in the build directory (at most 200). |
+| `output` | The printed part of the output (the `--tail` lines or all), or `null`. |
+
+**`--tree`.** loomtty uses the system `git` (never a shell) to:
+
+1. find the repository root; refuse a repository without a commit, and
+   unresolved merge conflicts;
+2. refuse untracked, non-ignored files over 50 MiB (they are listed) unless
+   `--allow-large`;
+3. snapshot the working tree (tracked changes and untracked, non-ignored
+   files) as a commit on top of HEAD, using a temporary copy of the index: the
+   real index, the branch and the files are not touched. A clean tree sends
+   HEAD itself;
+4. push it to every host in parallel:
+   `git push --force <host>:<repo> <commit>:refs/loomtty/run/<tree>`, over
+   ssh with `BatchMode=yes` and the host's `ssh_port` (pre-push hooks are
+   skipped).
+
+The host's server then checks the commit out into `<builds>/<tree>` (a linked
+worktree of `repo`, created on first use, reused and force-checked-out after)
+and starts the command there. A failed push makes that host `125` with git's
+error; the other hosts still run. Each host needs a
+`[remote.hosts.repos.<name>]` entry (see [`[remote]`](/reference/configuration#remote));
+loomtty prints the lines to add when one is missing.
+
+- Build directories are disposable: the next `--tree` run with the same tree
+  name discards changes to tracked files there (untracked files stay). Do not
+  edit inside them.
+- Submodules and Git LFS are not handled: a submodule's uncommitted changes are
+  not sent.
+- Line endings follow each host's own git settings.
+- A build cache shared between trees (such as a common `CARGO_TARGET_DIR` in
+  `env`) is only safe for tools that lock it themselves, like Cargo: runs with
+  different tree names use it at the same time.
+
+**Requirements.** Both ends run loomtty 0.4.0 or newer (an older server is
+reported as such). A remote host needs `[remote] enabled = true`; the
+connection goes through `ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh
+must log in without a prompt. `--tree` also needs `git` on both machines and
+the host's repository reachable as `git push <host>:<repo>` over ssh.
+
+### `loomtty runs`
+
+```bash
+loomtty runs ls [HOST] [-n 20] [--json]
+loomtty runs log [HOST:]ID [--tail LINES | --all]
+loomtty runs stop [HOST:]ID
+```
+
+| Subcommand | Description |
+| ---------- | ----------- |
+| `ls` | The newest runs on this machine or on `HOST`: `ID`, `RESULT`, `STARTED`, `TIME`, `LINES` and `COMMAND`. `--json` prints `{"host", "runs"}`, each run with `id`, `state`, `reason`, `exit_code`, `command`, `cwd`, `session`, `started_ms`, `duration_ms`, `output_bytes`, `output_lines`, `truncated` and `message`. |
+| `log` | Print a run's output: the last 200 lines by default, `--tail N` lines, or `--all`. Works while the run is still going (what it has written so far). |
+| `stop` | Stop a run and its whole process tree. Prints `stopped HOST:ID`; exits `3` (printing `... had already ended`) when the run was no longer running. |
+
+`HOST` is a `[[remote.hosts]]` name or `local`; a bare `ID` is a run on this
+machine. `runs` exits with `0` on success, `1` on error, `2` on invalid usage
+(and `3` from `stop` as above).
+
 ## The server daemon
 
 `loomtty-server` is normally **auto-started** by the client — you rarely run it
@@ -280,3 +438,4 @@ by hand. When you do, these flags apply:
 - [Configuration](/reference/configuration) — `config.toml` options
 - [Remote & Predictive Echo](/guide/remote-attach) — remote attach setup
 - [Peer Mailboxes](/guide/peer-mailbox) — messages between agents
+- [Running Commands](/guide/run) — `loomtty run` on this or other machines

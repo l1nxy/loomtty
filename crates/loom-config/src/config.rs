@@ -635,4 +635,132 @@ mod tests {
         ok.remote.hosts[0].udp_host = "fd00::1".into();
         assert!(ok.validate().is_ok());
     }
+
+    #[test]
+    fn run_section_defaults_and_bounds() {
+        let c = LoomConfig::default();
+        assert_eq!(c.run.session, "jobs");
+        assert_eq!(c.run.keep_days, 7);
+        assert!(c.validate().is_ok());
+
+        let cfg: LoomConfig =
+            toml::from_str("[run]\nsession = \"builds\"\nkeep_days = 1\n").unwrap();
+        assert_eq!(cfg.run.session, "builds");
+        assert_eq!(cfg.run.keep_days, 1);
+        assert!(cfg.validate().is_ok());
+
+        let cfg: LoomConfig = toml::from_str("[run]\nkeep_days = 30\n").unwrap();
+        assert_eq!(cfg.run.session, "jobs");
+
+        type Mutate = fn(&mut LoomConfig);
+        let cases: &[(&str, Mutate)] = &[
+            ("keep_days=0", |c| c.run.keep_days = 0),
+            ("session empty", |c| c.run.session = String::new()),
+            ("session upper", |c| c.run.session = "Jobs".into()),
+            ("session space", |c| c.run.session = "my jobs".into()),
+            ("session dash", |c| c.run.session = "-x".into()),
+        ];
+        for (label, mutate) in cases {
+            assert_validation_rejects(label, *mutate);
+        }
+    }
+
+    #[test]
+    fn remote_host_repos_parse_and_default_empty() {
+        let toml = "[[remote.hosts]]\nname = \"build\"\nhost = \"build\"\n\n\
+                    [remote.hosts.repos.loomtty]\nrepo = \"G:/code/loomtty\"\n\
+                    builds = \"D:/builds/loomtty\"\n\
+                    env = { CARGO_TARGET_DIR = \"D:/builds/loomtty/target\" }\n\n\
+                    [remote.hosts.repos.web]\nrepo = \"/src/web\"\nbuilds = \"/b/web\"\n\n\
+                    [[remote.hosts]]\nname = \"mac\"\nhost = \"me@mac\"\n";
+        let cfg: LoomConfig = toml::from_str(toml).unwrap();
+        assert!(cfg.validate().is_ok());
+        let build = &cfg.remote.hosts[0];
+        assert_eq!(build.repos.len(), 2);
+        let loomtty = &build.repos["loomtty"];
+        assert_eq!(loomtty.repo, "G:/code/loomtty");
+        assert_eq!(loomtty.builds, "D:/builds/loomtty");
+        assert_eq!(
+            loomtty.env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("D:/builds/loomtty/target")
+        );
+        assert!(build.repos["web"].env.is_empty());
+        assert!(cfg.remote.hosts[1].repos.is_empty());
+
+        // A repo entry needs both paths.
+        let missing = "[[remote.hosts]]\nname = \"b\"\nhost = \"b\"\n\
+                       [remote.hosts.repos.x]\nrepo = \"/src\"\n";
+        assert!(toml::from_str::<LoomConfig>(missing).is_err());
+    }
+
+    #[test]
+    fn remote_host_repo_validation_rejects_hostile_paths() {
+        fn with_repo(repo: &str, builds: &str, env: &[(&str, &str)]) -> LoomConfig {
+            let mut c = LoomConfig::default();
+            let mut host = RemoteHostConfig::new("b", "b", 7890, 22);
+            host.repos.insert(
+                "proj".to_string(),
+                RunRepoConfig {
+                    repo: repo.to_string(),
+                    builds: builds.to_string(),
+                    env: env
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                },
+            );
+            c.remote.hosts.push(host);
+            c
+        }
+
+        assert!(
+            with_repo("/src/proj", "/b/proj", &[("K", "")])
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            with_repo(r"C:\src\proj dir", "D:/b", &[])
+                .validate()
+                .is_ok(),
+            "spaces and backslashes are fine"
+        );
+        assert!(
+            with_repo(r"\\server\share\proj", "c:/b", &[])
+                .validate()
+                .is_ok(),
+            "UNC paths and lower-case drives are absolute"
+        );
+        for (repo, builds) in [
+            ("", "/b"),
+            ("/src", ""),
+            ("-c", "/b"),
+            ("/src", "--upload-pack=x"),
+            ("/src\n/x", "/b"),
+            ("/src", "/b\r"),
+            ("/src\0", "/b"),
+            ("/it's", "/b"),
+            ("/src", "/b'; rm -rf ~; '"),
+            ("~/src/proj", "/b"),
+            ("src/proj", "/b"),
+            ("/src", "builds"),
+            ("C:", "/b"),
+            ("C:proj", "/b"),
+        ] {
+            assert!(
+                with_repo(repo, builds, &[]).validate().is_err(),
+                "repo={repo:?} builds={builds:?} accepted"
+            );
+        }
+        for env in [
+            &[("", "v")][..],
+            &[("A=B", "v")],
+            &[("A\0", "v")],
+            &[("A", "v\0")],
+        ] {
+            assert!(
+                with_repo("/src", "/b", env).validate().is_err(),
+                "env {env:?} accepted"
+            );
+        }
+    }
 }

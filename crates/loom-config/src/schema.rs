@@ -1,5 +1,7 @@
 //! Configuration schema: all struct/enum definitions and their defaults.
 
+use std::collections::BTreeMap;
+
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +50,8 @@ pub struct LoomConfig {
     pub web: WebConfig,
     #[garde(dive)]
     pub peer: PeerConfig,
+    #[garde(dive)]
+    pub run: RunConfig,
 }
 
 /// Controls when ligatures are applied during shaping.
@@ -1136,6 +1140,11 @@ pub struct RemoteHostConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[garde(custom(validate_udp_host))]
     pub udp_host: String,
+    /// `loomtty run --tree` targets on this host, by repository name
+    /// (`[remote.hosts.repos.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[garde(custom(validate_run_repos))]
+    pub repos: BTreeMap<String, RunRepoConfig>,
 }
 
 impl RemoteHostConfig {
@@ -1148,8 +1157,115 @@ impl RemoteHostConfig {
             ssh_port,
             transport: None,
             udp_host: String::new(),
+            repos: BTreeMap::new(),
         }
     }
+}
+
+/// Where `loomtty run --tree` delivers one repository on a remote host
+/// (`[remote.hosts.repos.<name>]`). Paths are on that host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRepoConfig {
+    /// Any clone of the project on the host; the pushed commit lands in it
+    /// and build directories are its linked worktrees.
+    pub repo: String,
+    /// Parent of the build directories, one per tree name.
+    pub builds: String,
+    /// Extra environment for runs in this repository (applied before the
+    /// command line's `--env`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+fn validate_run_repos(repos: &BTreeMap<String, RunRepoConfig>, _context: &()) -> garde::Result {
+    for (name, repo) in repos {
+        validate_run_repo(name, repo).map_err(garde::Error::new)?;
+    }
+    Ok(())
+}
+
+/// An absolute path on a host of either kind: `/...`, `X:/...`, `X:\...`
+/// or a UNC path `\\...`.
+fn is_absolute_host_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
+}
+
+/// Rules for one `[remote.hosts.repos.<name>]` entry. The paths travel
+/// over ssh into `git` command lines, so they must not look like options
+/// or carry characters that break quoting.
+fn validate_run_repo(name: &str, repo: &RunRepoConfig) -> Result<(), String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(format!(
+            "repos: name {name:?} must be non-empty without control characters"
+        ));
+    }
+    for (field, value) in [("repo", &repo.repo), ("builds", &repo.builds)] {
+        if value.is_empty() {
+            return Err(format!("repos.{name}.{field} cannot be empty"));
+        }
+        if value.starts_with('-') {
+            return Err(format!("repos.{name}.{field} cannot start with '-'"));
+        }
+        if value.contains(['\n', '\r', '\0', '\'']) {
+            return Err(format!(
+                "repos.{name}.{field} cannot contain a newline, NUL or single quote"
+            ));
+        }
+        // The server refuses anything else, but only after the push; git
+        // would resolve a relative or `~` path against the remote home.
+        if !is_absolute_host_path(value) {
+            return Err(format!(
+                "repos.{name}.{field} must be an absolute path on the host \
+                 (such as /srv/proj or D:/proj), got {value:?}"
+            ));
+        }
+    }
+    for (key, value) in &repo.env {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err(format!(
+                "repos.{name}.env: variable name {key:?} must be non-empty without '=' or NUL"
+            ));
+        }
+        if value.contains('\0') {
+            return Err(format!("repos.{name}.env.{key} cannot contain NUL"));
+        }
+    }
+    Ok(())
+}
+
+// ── Runs (`loomtty run`) ───────────────────────────────────────────
+
+/// Server-side `[run]`: where `loomtty run` panes open and how long their
+/// records are kept.
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[serde(default)]
+pub struct RunConfig {
+    /// Session for run panes when the request names none. Created on
+    /// demand as a temporary session.
+    #[garde(custom(validate_run_session))]
+    pub session: String,
+    /// Days to keep finished runs' logs and records.
+    #[garde(range(min = 1))]
+    pub keep_days: u32,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        RunConfig {
+            session: loom_session::run::DEFAULT_RUN_SESSION.to_string(),
+            keep_days: loom_session::run::DEFAULT_RUN_KEEP_DAYS,
+        }
+    }
+}
+
+fn validate_run_session(value: &str, _context: &()) -> garde::Result {
+    loom_session::names::validate_name(value).map_err(garde::Error::new)
 }
 
 // ── Session restore ─────────────────────────────────────────────────

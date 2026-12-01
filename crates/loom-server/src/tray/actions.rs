@@ -49,7 +49,9 @@ fn attach_or_switch(state: &Arc<Mutex<Server>>, session_name: &str) {
         server.tray_switch_client_to_session(client_id, session_name);
     } else {
         drop(server);
-        spawn_client(&[session_name]);
+        // `attach <name>`: a bare name would be taken for a subcommand
+        // when a session is called `run`, `ls`, ...
+        spawn_client(&["attach", session_name]);
     }
 }
 

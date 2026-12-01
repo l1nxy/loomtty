@@ -27,6 +27,7 @@ fn test_client(id: u64, session_name: &str) -> ClientState {
         flow: Default::default(),
         stall: Default::default(),
         flow_acked: None,
+        peer_version: loom_protocol::codec::MIN_RUN_VERSION,
     }
 }
 
@@ -300,6 +301,20 @@ fn get_or_create_session_revives_a_zombie_empty_session() {
         1,
         "reattaching to a zombie empty session must produce a live pane"
     );
+}
+
+#[test]
+fn opening_the_run_session_by_name_creates_it_ephemeral() {
+    let mut server = Server::new("", 8.0, TerminalColors::default());
+    server.get_or_create_session(loom_session::run::DEFAULT_RUN_SESSION);
+    let jobs = &server.sessions[loom_session::run::DEFAULT_RUN_SESSION];
+    assert!(jobs.ephemeral);
+    assert_eq!(jobs.panes.len(), 1, "a person who opens it gets a shell");
+    assert!(!server.had_session);
+    server.get_or_create_session("work");
+    assert!(!server.sessions["work"].ephemeral);
+    assert!(server.had_session);
+    server.sessions.clear();
 }
 
 #[test]

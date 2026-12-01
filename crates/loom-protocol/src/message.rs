@@ -586,6 +586,36 @@ pub enum ClientMessage {
         name: Option<String>,
         limit: u32,
     },
+    /// `loomtty run`: start `spec` in a pane of this server.
+    ///
+    /// Answered with [`ServerMessage::RunStarted`] once the run is
+    /// registered. With `wait`, [`ServerMessage::RunFinished`] follows on
+    /// the same connection when the run ends (a deferred reply). A request
+    /// rejected before a run is registered gets `RunFinished` with
+    /// [`RunEnd::StartFailed`] directly, without `RunStarted`, whatever
+    /// `wait` says. Needs a server of at least `MIN_RUN_VERSION`.
+    RunStart {
+        spec: RunSpec,
+        wait: bool,
+    },
+    /// `loomtty runs ls`: `Some(id)` asks for that run (an empty list when
+    /// it is unknown); `None` asks for the most recent `limit` runs.
+    /// Answered with [`ServerMessage::RunList`].
+    RunQuery {
+        id: Option<String>,
+        limit: u32,
+    },
+    /// Read part of a run's output log. Answered with
+    /// [`ServerMessage::RunLogChunk`].
+    RunLogRead {
+        id: String,
+        range: RunLogRange,
+    },
+    /// End a run (its whole process tree). Answered with
+    /// [`ServerMessage::RunStopReply`].
+    RunStop {
+        id: String,
+    },
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).
@@ -741,6 +771,38 @@ pub enum ServerMessage {
     PeerListReply { host: String, peers: Vec<PeerInfo> },
     /// Reply to [`ClientMessage::PeerLog`], oldest first.
     PeerLogReply { entries: Vec<PeerLogEntry> },
+    /// Reply to [`ClientMessage::RunStart`]: the run is registered under
+    /// `id`.
+    RunStarted { id: String },
+    /// A run ended: the deferred reply to a waiting
+    /// [`ClientMessage::RunStart`], or its immediate reply when the request
+    /// failed validation (then `info.id` may be empty and `info.message`
+    /// says why). `changed_files` lists the `git status` entries a `--tree`
+    /// run added or changed in its build directory (at most
+    /// `RUN_CHANGED_FILES_MAX` entries and `RUN_CHANGED_FILES_MAX_BYTES`).
+    RunFinished {
+        info: RunInfo,
+        changed_files: Vec<String>,
+    },
+    /// Reply to [`ClientMessage::RunQuery`], newest first, trimmed to the
+    /// frame budget.
+    RunList { runs: Vec<RunInfo> },
+    /// Reply to [`ClientMessage::RunLogRead`]. `data` is UTF-8 text cut on
+    /// character boundaries and starts at byte `offset` of the log;
+    /// `next_offset` is where a following `Bytes` read continues. `eof`:
+    /// `data` reaches the current end of the log. `running`: the run has
+    /// not finished, so the log may still grow.
+    RunLogChunk {
+        id: String,
+        offset: u64,
+        next_offset: u64,
+        data: String,
+        eof: bool,
+        running: bool,
+    },
+    /// Reply to [`ClientMessage::RunStop`]. `stopped` is `false` when the
+    /// run had already ended (or its end reason was already decided).
+    RunStopReply { id: String, stopped: bool },
 }
 
 /// Outcome of a [`ClientMessage::PeerSend`].
@@ -837,6 +899,128 @@ pub struct PeerLogEntry {
     pub path: String,
 }
 
+/// What [`ClientMessage::RunStart`] runs.
+///
+/// **Wire-format invariant.** Positional msgpack array: only ever append
+/// fields (with `#[serde(default)]`). That lets a newer reader decode an
+/// older, shorter array; an older reader rejects a longer one
+/// (`LengthMismatch`), so a client may send an appended field only to a
+/// server whose version knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSpec {
+    /// Program and arguments, passed as they are (no shell).
+    pub argv: Vec<String>,
+    /// Working directory. Without `tree`: an existing directory on the
+    /// server's machine (`None` = the server's default). With `tree`: a
+    /// relative path inside the build directory (`None` = its root).
+    pub cwd: Option<String>,
+    /// Extra environment, applied last, in order.
+    pub env: Vec<(String, String)>,
+    /// Session to open the pane in; `""` = the server's `[run] session`.
+    pub session: String,
+    /// Kill the process tree after this long, counted from registration.
+    /// `None` = no limit.
+    pub timeout_ms: Option<u64>,
+    /// Check out a pushed commit into a build directory first.
+    pub tree: Option<RunTree>,
+}
+
+/// The `--tree` part of a [`RunSpec`]: the server checks out `commit` from
+/// the repository `repo` into the worktree `dir` before running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTree {
+    /// Path of any clone of the project on the server's machine.
+    pub repo: String,
+    /// Build directory (a linked worktree of `repo`) on the server's
+    /// machine.
+    pub dir: String,
+    /// Full commit id, 40 or 64 lowercase hex digits.
+    pub commit: String,
+}
+
+/// One run, as reported by [`ServerMessage::RunFinished`] and
+/// [`ServerMessage::RunList`].
+///
+/// **Wire-format invariant.** Positional msgpack array: only ever append
+/// fields (with `#[serde(default)]`). That lets a newer reader decode an
+/// older, shorter array; an older reader rejects a longer one
+/// (`LengthMismatch`), so the server may send an appended field only to
+/// clients whose version knows it (as [`SessionInfo::ephemeral`] does).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    /// 12 characters `[0-9a-z]`; empty for a request rejected before it
+    /// was registered.
+    pub id: String,
+    pub state: RunState,
+    /// Why the run ended; `None` until it has.
+    pub reason: Option<RunEnd>,
+    /// The program's own exit status, when it ran and was reaped.
+    pub exit_code: Option<i32>,
+    /// `argv` joined for display, cut to `RUN_COMMAND_PREVIEW_MAX` bytes.
+    pub command: String,
+    /// Working directory the program was started in (or asked for).
+    pub cwd: String,
+    /// Session the pane was opened in.
+    pub session: String,
+    /// Unix milliseconds when the run was registered.
+    pub started_ms: u64,
+    /// Wall time from registration to the end; `None` while running.
+    pub duration_ms: Option<u64>,
+    /// Size of the output log in bytes.
+    pub output_bytes: u64,
+    /// Lines in the output log.
+    pub output_lines: u64,
+    /// The log is incomplete: lines were lost or the size cap was hit.
+    pub truncated: bool,
+    /// Human-readable detail, e.g. why the run failed to start.
+    pub message: String,
+}
+
+/// Lifecycle of a run. `Preparing` and `Finishing` happen only for runs
+/// with a [`RunTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunState {
+    /// Locking and checking out the build directory.
+    Preparing,
+    /// The program is running in its pane.
+    Running,
+    /// The program has exited; the remaining output is being collected.
+    Draining,
+    /// Comparing the build directory with its state before the run.
+    Finishing,
+    /// Ended; [`RunInfo::reason`] says why.
+    Finished,
+}
+
+/// Why a run ended. The exit status lives only in [`RunInfo::exit_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunEnd {
+    /// The program exited on its own.
+    Exited,
+    /// `timeout_ms` passed; the process tree was killed.
+    TimedOut,
+    /// Ended by [`ClientMessage::RunStop`].
+    Stopped,
+    /// Its pane (or the pane's column or session) was closed.
+    PaneClosed,
+    /// The request was rejected or the program could not be started.
+    StartFailed,
+    /// Locking or checking out the build directory failed.
+    TreeFailed,
+    /// The server stopped while the run was in progress.
+    ServerRestarted,
+}
+
+/// Which part of a run's log [`ClientMessage::RunLogRead`] asks for. The
+/// server clamps `max_bytes` to `RUN_LOG_CHUNK_MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunLogRange {
+    /// Up to `max_bytes` starting at byte `offset`.
+    Bytes { offset: u64, max_bytes: u32 },
+    /// The last `lines` lines, at most `max_bytes` of them.
+    Tail { lines: u32, max_bytes: u32 },
+}
+
 /// Direction of the edge bounce.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum BounceDirection {
@@ -856,6 +1040,25 @@ pub struct SessionInfo {
     pub pane_count: usize,
     /// Number of attached clients.
     pub client_count: usize,
+    /// A temporary session (such as the one `loomtty run` uses): never
+    /// saved or restored, and skipped when a client picks a session to
+    /// attach to automatically. See [`SessionInfo::is_ephemeral`].
+    ///
+    /// Sent only to clients of [`MIN_RUN_VERSION`] or newer: a 0.3 client
+    /// decodes a four-element array and rejects a longer one, so for it
+    /// the server leaves this `None` (not encoded) and drops ephemeral
+    /// sessions from the list.
+    ///
+    /// [`MIN_RUN_VERSION`]: crate::codec::MIN_RUN_VERSION
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+}
+
+impl SessionInfo {
+    /// Whether the server marked this session as ephemeral.
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral == Some(true)
+    }
 }
 
 /// Detailed session info returned by GetSessionInfo IPC command.

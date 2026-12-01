@@ -1,15 +1,22 @@
-//! The connection `loomtty peer` uses: one request, one reply, to the
-//! local server (Unix socket / Windows named pipe) or to a saved remote
-//! host through `ssh -W 127.0.0.1:<port>`.
+//! The control connection `loomtty peer` and `loomtty run` / `runs` use:
+//! a `__control__` client of the local server (Unix socket / Windows named
+//! pipe) or of a saved remote host through `ssh -W 127.0.0.1:<port>`.
 //!
-//! Deliberately separate from `control.rs`: peer needs the server's
-//! numeric version (to refuse servers older than 0.3.0), retries a busy
-//! Windows pipe, and must tell "the connection dropped before the reply"
-//! apart from a server error.
+//! Deliberately separate from `control.rs`: these commands need the
+//! server's numeric version (to refuse servers too old for the feature),
+//! retry a busy Windows pipe, and must tell "the connection dropped before
+//! the reply" apart from a server error.
+//!
+//! A [`Protocol`] names the minimum server version and the replies that
+//! belong to the feature. [`request`] is one request and one reply; a
+//! [`Conversation`] keeps the connection open for several requests and
+//! replies (`RunStart` -> `RunStarted` -> `RunFinished` -> `RunLogRead` ->
+//! `RunLogChunk` ...).
 
 use crate::connection::{SshTunnel, classify_ssh_stderr};
 use loom_protocol::codec;
 use loom_protocol::message::{ClientMessage, ServerMessage};
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -18,19 +25,64 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(windows)]
 const PIPE_BUSY_RETRY: Duration = Duration::from_secs(1);
 
-/// ssh options for a peer request: never prompt (an agent cannot answer),
-/// fail fast on an unreachable host, and accept a first-seen host key the
-/// same way `loomtty remote`'s probe does.
-const SSH_OPTS: &[&str] = &[
+/// ssh options for a control connection: never prompt (an agent cannot
+/// answer), fail fast on an unreachable host, accept a first-seen host key
+/// the same way `loomtty remote`'s probe does, and keep a long quiet wait
+/// (`recv --wait`, a long `run`) from being cut by a middlebox.
+pub(crate) const SSH_OPTS: &[&str] = &[
     "-o",
     "BatchMode=yes",
     "-o",
     "ConnectTimeout=10",
     "-o",
     "StrictHostKeyChecking=accept-new",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=3",
 ];
 
-/// Where a peer request goes.
+/// What a feature needs from the connection.
+#[derive(Debug)]
+pub(crate) struct Protocol {
+    /// The command name used in "... needs x.y.z or newer".
+    pub feature: &'static str,
+    /// Oldest server version that understands the feature's requests.
+    pub min_version: u32,
+    /// Wire names of the server messages that count as a reply. Any other
+    /// server message is skipped; a reply that does not decode is an
+    /// error (skipping it would wait forever for a reply that came).
+    pub replies: &'static [&'static str],
+}
+
+/// `loomtty peer`.
+pub(crate) const PEER: Protocol = Protocol {
+    feature: "peer",
+    min_version: codec::MIN_PEER_VERSION,
+    replies: &[
+        "PeerSendResult",
+        "PeerMessages",
+        "PeerListReply",
+        "PeerLogReply",
+        "Error",
+    ],
+};
+
+/// `loomtty run` / `loomtty runs`.
+pub(crate) const RUN: Protocol = Protocol {
+    feature: "run",
+    min_version: codec::MIN_RUN_VERSION,
+    replies: &[
+        "RunStarted",
+        "RunFinished",
+        "RunList",
+        "RunLogChunk",
+        "RunStopReply",
+        "Error",
+    ],
+};
+
+/// Where a request goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     /// The loomtty-server on this machine.
@@ -65,7 +117,7 @@ impl Target {
 pub(crate) enum ExchangeError {
     /// The handshake failed: nothing (or not a loomtty-server) answered.
     Handshake(io::Error),
-    /// The server is older than `MIN_PEER_VERSION` (its packed version).
+    /// The server is older than the protocol's minimum (its packed version).
     TooOld(u32),
     /// The connection closed after a good handshake, before the reply.
     ClosedBeforeReply,
@@ -77,11 +129,12 @@ pub(crate) enum ExchangeError {
     SshGaveUp,
 }
 
-/// Send `msg` to `target` and return the server's reply: a `Peer*` reply
-/// or `ServerMessage::Error`. `deadline` bounds the whole exchange
-/// (`None` = wait as long as it takes, for `recv --wait`).
+/// Send `msg` to `target` and return the server's reply: one of
+/// `proto.replies`. `deadline` bounds the whole exchange (`None` = wait as
+/// long as it takes, for `recv --wait`).
 pub(crate) fn request(
     target: &Target,
+    proto: &'static Protocol,
     msg: &ClientMessage,
     deadline: Option<Duration>,
 ) -> Result<ServerMessage, String> {
@@ -89,55 +142,201 @@ pub(crate) fn request(
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the I/O runtime: {e}"))?;
-    rt.block_on(async {
-        match target {
-            Target::Local => request_local(msg, deadline).await,
-            Target::Ssh(t) => request_ssh(t, msg, deadline).await,
-        }
+    rt.block_on(request_async(target, proto, msg, deadline))
+}
+
+/// [`request`] inside an existing runtime.
+pub(crate) async fn request_async(
+    target: &Target,
+    proto: &'static Protocol,
+    msg: &ClientMessage,
+    deadline: Option<Duration>,
+) -> Result<ServerMessage, String> {
+    let mut conv = Conversation::connect(target, proto).await?;
+    let outcome = within(deadline, async {
+        conv.handshake().await?;
+        conv.send(msg).await?;
+        conv.recv().await
     })
+    .await;
+    match outcome {
+        Ok(reply) => {
+            // The reply is fully read, so killing ssh loses nothing.
+            conv.close().await;
+            Ok(reply)
+        }
+        Err(e) => Err(conv.fail(e).await),
+    }
 }
 
-async fn request_local(
-    msg: &ClientMessage,
+/// `fut`, bounded by `deadline` when one is given.
+pub(crate) async fn within<T>(
     deadline: Option<Duration>,
-) -> Result<ServerMessage, String> {
-    let stream = connect_local().await?;
-    let (reader, writer) = tokio::io::split(stream);
-    let mut reader = tokio::io::BufReader::new(reader);
-    let mut writer = tokio::io::BufWriter::new(writer);
-    exchange_within(&mut reader, &mut writer, msg, deadline)
-        .await
-        .map_err(|e| describe_local_error(&e))
+    fut: impl Future<Output = Result<T, ExchangeError>>,
+) -> Result<T, ExchangeError> {
+    match deadline {
+        Some(limit) => tokio::time::timeout(limit, fut)
+            .await
+            .unwrap_or(Err(ExchangeError::TimedOut(limit))),
+        None => fut.await,
+    }
 }
 
-async fn request_ssh(
-    target: &SshTarget,
-    msg: &ClientMessage,
-    deadline: Option<Duration>,
-) -> Result<ServerMessage, String> {
-    crate::remote_validate::validate_fields(&target.host, target.port, target.ssh_port)
-        .map_err(|e| format!("invalid [[remote.hosts]] entry {:?}: {e}", target.name))?;
-    let mut tunnel = SshTunnel::spawn(&target.host, target.port, target.ssh_port, SSH_OPTS)
-        .await
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                "ssh binary not found in PATH".to_string()
-            } else {
-                format!("failed to launch ssh: {e}")
+type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
+type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// One control connection that carries several requests and replies.
+///
+/// Errors come back as [`ExchangeError`]; turn one into a message with
+/// [`Conversation::fail`], which also ends the connection (for ssh it
+/// needs ssh's whole stderr, so it stops ssh first).
+pub(crate) struct Conversation {
+    reader: tokio::io::BufReader<BoxRead>,
+    writer: tokio::io::BufWriter<BoxWrite>,
+    proto: &'static Protocol,
+    target: Target,
+    tunnel: Option<SshTunnel>,
+}
+
+impl Conversation {
+    /// Open the transport to `target` (local socket or ssh). The
+    /// handshake is a separate step ([`Conversation::handshake`]) so a
+    /// caller can bound it with its own deadline.
+    pub(crate) async fn connect(
+        target: &Target,
+        proto: &'static Protocol,
+    ) -> Result<Conversation, String> {
+        match target {
+            Target::Local => {
+                let stream = connect_local().await?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok(Self::over(
+                    Box::new(reader),
+                    Box::new(writer),
+                    proto,
+                    target.clone(),
+                    None,
+                ))
             }
-        })?;
-    let (stdin, stdout) = tunnel.take_stdio();
-    let mut reader = tokio::io::BufReader::new(stdout);
-    let mut writer = tokio::io::BufWriter::new(stdin);
-    let outcome = tokio::select! {
-        result = exchange_within(&mut reader, &mut writer, msg, deadline) => result,
-        () = wait_for_ssh_to_give_up(&tunnel) => Err(ExchangeError::SshGaveUp),
-    };
-    drop(reader);
-    drop(writer);
-    // The reply (if any) is fully read, so killing ssh loses nothing.
-    let (_status, stderr) = tunnel.shutdown().await;
-    outcome.map_err(|e| describe_ssh_error(&e, target, &stderr))
+            Target::Ssh(t) => {
+                crate::remote_validate::validate_fields(&t.host, t.port, t.ssh_port)
+                    .map_err(|e| format!("invalid [[remote.hosts]] entry {:?}: {e}", t.name))?;
+                let mut tunnel = SshTunnel::spawn(&t.host, t.port, t.ssh_port, SSH_OPTS)
+                    .await
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::NotFound {
+                            "ssh binary not found in PATH".to_string()
+                        } else {
+                            format!("failed to launch ssh: {e}")
+                        }
+                    })?;
+                let (stdin, stdout) = tunnel.take_stdio();
+                Ok(Self::over(
+                    Box::new(stdout),
+                    Box::new(stdin),
+                    proto,
+                    target.clone(),
+                    Some(tunnel),
+                ))
+            }
+        }
+    }
+
+    /// A conversation over any byte stream (tests use in-memory pipes).
+    pub(crate) fn over(
+        reader: BoxRead,
+        writer: BoxWrite,
+        proto: &'static Protocol,
+        target: Target,
+        tunnel: Option<SshTunnel>,
+    ) -> Conversation {
+        Conversation {
+            reader: tokio::io::BufReader::new(reader),
+            writer: tokio::io::BufWriter::new(writer),
+            proto,
+            target,
+            tunnel,
+        }
+    }
+
+    /// Hello, and check the server is new enough for the protocol.
+    pub(crate) async fn handshake(&mut self) -> Result<(), ExchangeError> {
+        let Conversation {
+            reader,
+            writer,
+            proto,
+            tunnel,
+            ..
+        } = self;
+        guard(tunnel.as_ref(), handshake(reader, writer, proto)).await
+    }
+
+    /// Send one request.
+    pub(crate) async fn send(&mut self, msg: &ClientMessage) -> Result<(), ExchangeError> {
+        let Conversation { writer, tunnel, .. } = self;
+        guard(tunnel.as_ref(), send_msg(writer, msg)).await
+    }
+
+    /// Wait for the next reply (one of the protocol's replies).
+    pub(crate) async fn recv(&mut self) -> Result<ServerMessage, ExchangeError> {
+        let Conversation {
+            reader,
+            proto,
+            tunnel,
+            ..
+        } = self;
+        guard(tunnel.as_ref(), read_reply(reader, proto)).await
+    }
+
+    /// End a healthy conversation.
+    pub(crate) async fn close(self) {
+        let Conversation {
+            reader,
+            writer,
+            tunnel,
+            ..
+        } = self;
+        drop(reader);
+        drop(writer);
+        if let Some(tunnel) = tunnel {
+            let _ = tunnel.shutdown().await;
+        }
+    }
+
+    /// End the conversation after `e` and describe what went wrong.
+    pub(crate) async fn fail(self, e: ExchangeError) -> String {
+        let Conversation {
+            reader,
+            writer,
+            proto,
+            target,
+            tunnel,
+        } = self;
+        drop(reader);
+        drop(writer);
+        match (target, tunnel) {
+            (Target::Ssh(t), Some(tunnel)) => {
+                let (_status, stderr) = tunnel.shutdown().await;
+                describe_ssh_error(&e, &t, &stderr, proto)
+            }
+            (Target::Ssh(t), None) => describe_ssh_error(&e, &t, "", proto),
+            (Target::Local, _) => describe_local_error(&e, proto),
+        }
+    }
+}
+
+/// `fut`, cut short when ssh gives up (see [`wait_for_ssh_to_give_up`]).
+async fn guard<T>(
+    tunnel: Option<&SshTunnel>,
+    fut: impl Future<Output = Result<T, ExchangeError>>,
+) -> Result<T, ExchangeError> {
+    match tunnel {
+        None => fut.await,
+        Some(tunnel) => tokio::select! {
+            result = fut => result,
+            () = wait_for_ssh_to_give_up(tunnel) => Err(ExchangeError::SshGaveUp),
+        },
+    }
 }
 
 /// Resolve once ssh's stderr shows a fatal error. Win32-OpenSSH's ssh.exe
@@ -226,9 +425,11 @@ fn server_not_running() -> String {
 }
 
 /// [`exchange`] bounded by `deadline` when one is given.
+#[cfg(test)]
 async fn exchange_within<R, W>(
     reader: &mut R,
     writer: &mut W,
+    proto: &Protocol,
     msg: &ClientMessage,
     deadline: Option<Duration>,
 ) -> Result<ServerMessage, ExchangeError>
@@ -236,24 +437,33 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    match deadline {
-        Some(limit) => tokio::time::timeout(limit, exchange(reader, writer, msg))
-            .await
-            .unwrap_or(Err(ExchangeError::TimedOut(limit))),
-        None => exchange(reader, writer, msg).await,
-    }
+    within(deadline, exchange(reader, writer, proto, msg)).await
 }
 
-/// Handshake as a `__control__` client, check the server is new enough,
-/// send `msg` and wait for its reply. Frames that are not a peer reply
-/// (data frames, unrelated or undecodable control messages) are skipped;
-/// a peer reply that does not decode is an error. A too-old server gets
-/// nothing beyond the hello.
+/// Handshake, send `msg` and wait for its reply.
+#[cfg(test)]
 pub(crate) async fn exchange<R, W>(
     reader: &mut R,
     writer: &mut W,
+    proto: &Protocol,
     msg: &ClientMessage,
 ) -> Result<ServerMessage, ExchangeError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    handshake(reader, writer, proto).await?;
+    send_msg(writer, msg).await?;
+    read_reply(reader, proto).await
+}
+
+/// Hello as a `__control__` client and check the server is new enough
+/// for `proto`. A too-old server gets nothing beyond the hello.
+async fn handshake<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    proto: &Protocol,
+) -> Result<(), ExchangeError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -273,31 +483,48 @@ where
     let (_compat, version) = codec::read_server_hello_version(reader)
         .await
         .map_err(ExchangeError::Handshake)?;
-    if version < codec::MIN_PEER_VERSION {
+    if version < proto.min_version {
         return Err(ExchangeError::TooOld(version));
     }
+    Ok(())
+}
+
+async fn send_msg<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &ClientMessage,
+) -> Result<(), ExchangeError> {
     codec::encode_client_msg(writer, msg)
         .await
         .map_err(after_handshake)?;
-    writer.flush().await.map_err(after_handshake)?;
+    writer.flush().await.map_err(after_handshake)
+}
+
+/// Wait for the next message that is one of `proto.replies`. Frames that
+/// are not a reply (data frames, unrelated or undecodable control
+/// messages) are skipped.
+async fn read_reply<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    proto: &Protocol,
+) -> Result<ServerMessage, ExchangeError> {
     loop {
-        match read_server_msg(reader).await {
-            Ok(Some(reply)) if is_peer_reply(&reply) => return Ok(reply),
-            Ok(_) => continue,
+        match read_server_msg(reader, proto).await {
+            Ok(Some(reply)) => return Ok(reply),
+            Ok(None) => continue,
             Err(e) => return Err(after_handshake(e)),
         }
     }
 }
 
 /// Read one frame. Returns `None` for frames that are not a server
-/// message and for a server message this build cannot decode (a message
-/// type added by a newer server, which may send it to every client): its
-/// payload was read in full, so the stream stays in sync and the wait
-/// goes on. A bad header or an I/O error is returned, and so is a peer
-/// reply that does not decode: skipping it would leave `recv --wait`
-/// waiting forever for a reply that already came.
+/// message and for server messages that are not one of `proto.replies`
+/// (decodable or not: a message type added by a newer server, which may
+/// send it to every client): its payload was read in full, so the stream
+/// stays in sync and the wait goes on. A bad header or an I/O error is
+/// returned, and so is a reply that does not decode: skipping it would
+/// leave a wait running forever for a reply that already came.
 async fn read_server_msg<R: AsyncRead + Unpin>(
     reader: &mut R,
+    proto: &Protocol,
 ) -> io::Result<Option<ServerMessage>> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header).await?;
@@ -327,29 +554,20 @@ async fn read_server_msg<R: AsyncRead + Unpin>(
     if tag != codec::TAG_SERVER_MSG {
         return Ok(None);
     }
-    match rmp_serde::from_slice(&payload) {
-        Ok(msg) => Ok(Some(msg)),
-        Err(e) => match variant_name(&payload) {
-            Some(name) if PEER_REPLY_NAMES.contains(&name) => Err(io::Error::new(
+    match variant_name(&payload) {
+        Some(name) if proto.replies.contains(&name) => match rmp_serde::from_slice(&payload) {
+            Ok(msg) => Ok(Some(msg)),
+            Err(e) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "cannot decode the server's {name} reply ({e}); \
                      the server is probably a newer loomtty version"
                 ),
             )),
-            _ => Ok(None),
         },
+        _ => Ok(None),
     }
 }
-
-/// The wire names of the messages [`is_peer_reply`] accepts.
-const PEER_REPLY_NAMES: &[&str] = &[
-    "PeerSendResult",
-    "PeerMessages",
-    "PeerListReply",
-    "PeerLogReply",
-    "Error",
-];
 
 /// The variant name of an encoded `ServerMessage`, without decoding the
 /// rest. rmp-serde writes a unit variant as its name (a string) and any
@@ -387,17 +605,6 @@ fn msgpack_str(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(rest.get(..len)?).ok()
 }
 
-fn is_peer_reply(msg: &ServerMessage) -> bool {
-    matches!(
-        msg,
-        ServerMessage::PeerSendResult { .. }
-            | ServerMessage::PeerMessages { .. }
-            | ServerMessage::PeerListReply { .. }
-            | ServerMessage::PeerLogReply { .. }
-            | ServerMessage::Error { .. }
-    )
-}
-
 fn after_handshake(e: io::Error) -> ExchangeError {
     match e.kind() {
         io::ErrorKind::UnexpectedEof
@@ -411,21 +618,22 @@ fn after_handshake(e: io::Error) -> ExchangeError {
 const CLOSED_BEFORE_REPLY: &str =
     "connection closed before the server replied (server restart or network drop)";
 
-fn too_old(target: &Target, version: u32) -> String {
+fn too_old(target: &Target, version: u32, proto: &Protocol) -> String {
     format!(
-        "the server {} is loomtty {}; peer needs {} or newer",
+        "the server {} is loomtty {}; {} needs {} or newer",
         target.describe(),
         codec::unpack_version(version),
-        codec::unpack_version(codec::MIN_PEER_VERSION)
+        proto.feature,
+        codec::unpack_version(proto.min_version)
     )
 }
 
-pub(crate) fn describe_local_error(e: &ExchangeError) -> String {
+pub(crate) fn describe_local_error(e: &ExchangeError, proto: &Protocol) -> String {
     match e {
         ExchangeError::Handshake(e) => {
             format!("handshake with the local loomtty-server failed: {e}")
         }
-        ExchangeError::TooOld(v) => too_old(&Target::Local, *v),
+        ExchangeError::TooOld(v) => too_old(&Target::Local, *v, proto),
         ExchangeError::ClosedBeforeReply => CLOSED_BEFORE_REPLY.to_string(),
         ExchangeError::Io(e) => format!("connection to the local loomtty-server failed: {e}"),
         ExchangeError::TimedOut(limit) => format!(
@@ -439,12 +647,17 @@ pub(crate) fn describe_local_error(e: &ExchangeError) -> String {
 
 /// Turn a failed ssh exchange into one message, letting ssh's own stderr
 /// explain transport failures.
-pub(crate) fn describe_ssh_error(e: &ExchangeError, target: &SshTarget, stderr: &str) -> String {
+pub(crate) fn describe_ssh_error(
+    e: &ExchangeError,
+    target: &SshTarget,
+    stderr: &str,
+    proto: &Protocol,
+) -> String {
     let where_ = Target::Ssh(target.clone()).describe();
-    let ssh_reason = classify_peer_ssh_stderr(stderr, target);
+    let ssh_reason = classify_forward_ssh_stderr(stderr, target, proto);
     let last_line = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty());
     match e {
-        ExchangeError::TooOld(v) => too_old(&Target::Ssh(target.clone()), *v),
+        ExchangeError::TooOld(v) => too_old(&Target::Ssh(target.clone()), *v, proto),
         ExchangeError::Handshake(io_err) => match (ssh_reason, last_line) {
             (Some(reason), _) => reason,
             (None, Some(line)) => format!("ssh to {} failed: {line}", target.name),
@@ -478,11 +691,15 @@ pub(crate) fn describe_ssh_error(e: &ExchangeError, target: &SshTarget, stderr: 
     }
 }
 
-/// Classify ssh's stderr for a peer request. On top of the shared
+/// Classify ssh's stderr for a control connection. On top of the shared
 /// classification this recognises the two ways the `-W` forward itself
 /// fails after ssh logged in: nothing listens on the remote port, or sshd
 /// forbids forwarding.
-pub(crate) fn classify_peer_ssh_stderr(stderr: &str, target: &SshTarget) -> Option<String> {
+pub(crate) fn classify_forward_ssh_stderr(
+    stderr: &str,
+    target: &SshTarget,
+    proto: &Protocol,
+) -> Option<String> {
     if stderr.trim().is_empty() {
         return None;
     }
@@ -492,8 +709,8 @@ pub(crate) fn classify_peer_ssh_stderr(stderr: &str, target: &SshTarget) -> Opti
     if lower.contains("administratively prohibited") {
         return Some(format!(
             "sshd on {} refuses port forwarding (administratively prohibited); \
-             allow it (AllowTcpForwarding) for peer to reach that machine",
-            target.name
+             allow it (AllowTcpForwarding) for {} to reach that machine",
+            target.name, proto.feature
         ));
     }
     if lower.contains("open failed") || lower.contains("stdio forwarding failed") {
@@ -511,7 +728,7 @@ fn nothing_listens(target: &SshTarget) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use loom_protocol::codec::Frame;
     use loom_protocol::message::{PeerDelivery, PeerInfo, PeerRecvReason, SessionInfo};
@@ -535,6 +752,14 @@ mod tests {
         Hangup,
     }
 
+    /// Write the server hello announcing `version`.
+    pub(crate) async fn write_server_hello<W: AsyncWrite + Unpin>(w: &mut W, version: u32) {
+        let mut server_hello = Vec::from(*b"LOOM");
+        server_hello.extend_from_slice(&version.to_le_bytes());
+        w.write_all(&server_hello).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
     /// Run `exchange` against an in-memory fake server announcing
     /// `server_version`. Returns the client's result and the request the
     /// server read (None if the client sent nothing after the hello).
@@ -548,10 +773,7 @@ mod tests {
             let (mut sr, mut sw) = tokio::io::split(server);
             let (_compat, hello) = codec::read_client_hello(&mut sr).await.unwrap();
             assert_eq!(hello.session_name, "__control__");
-            let mut server_hello = Vec::from(*b"LOOM");
-            server_hello.extend_from_slice(&server_version.to_le_bytes());
-            sw.write_all(&server_hello).await.unwrap();
-            sw.flush().await.unwrap();
+            write_server_hello(&mut sw, server_version).await;
             let request = match codec::read_frame(&mut sr).await {
                 Ok(Frame::ClientMsg(m)) => Some(m),
                 _ => None,
@@ -575,14 +797,14 @@ mod tests {
             request
         });
         let (mut cr, mut cw) = tokio::io::split(client);
-        let result = exchange(&mut cr, &mut cw, &msg).await;
+        let result = exchange(&mut cr, &mut cw, &PEER, &msg).await;
         drop(cr);
         drop(cw);
         let request = server_task.await.unwrap();
         (result, request)
     }
 
-    fn current_version() -> u32 {
+    pub(crate) fn current_version() -> u32 {
         let mut parts = env!("CARGO_PKG_VERSION").split('.');
         let major = parts.next().unwrap().parse().unwrap();
         let minor = parts.next().unwrap().parse().unwrap();
@@ -620,7 +842,7 @@ mod tests {
         }
     }
 
-    fn raw_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn raw_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
         let mut frame = vec![tag];
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(payload);
@@ -779,16 +1001,15 @@ mod tests {
         let names: Vec<&str> = replies
             .iter()
             .map(|r| {
-                assert!(is_peer_reply(r));
                 let bytes = rmp_serde::to_vec(r).unwrap();
-                PEER_REPLY_NAMES
+                PEER.replies
                     .iter()
                     .copied()
                     .find(|&n| variant_name(&bytes) == Some(n))
                     .unwrap_or_else(|| panic!("no name read from {r:?}"))
             })
             .collect();
-        assert_eq!(names, PEER_REPLY_NAMES);
+        assert_eq!(names, PEER.replies);
 
         // str8 / str16 names and map16 / map32 headers.
         assert_eq!(variant_name(&[0xd9, 2, b'h', b'i']), Some("hi"));
@@ -806,6 +1027,80 @@ mod tests {
         assert_eq!(variant_name(&[0xde, 0]), None);
         assert_eq!(variant_name(&[0x93]), None);
         assert_eq!(variant_name(&[]), None);
+    }
+
+    #[test]
+    fn run_reply_names_match_the_encoding() {
+        use loom_protocol::message::{RunInfo, RunState};
+        let info = RunInfo {
+            id: String::new(),
+            state: RunState::Finished,
+            reason: None,
+            exit_code: None,
+            command: String::new(),
+            cwd: String::new(),
+            session: String::new(),
+            started_ms: 0,
+            duration_ms: None,
+            output_bytes: 0,
+            output_lines: 0,
+            truncated: false,
+            message: String::new(),
+        };
+        let replies = [
+            ServerMessage::RunStarted { id: String::new() },
+            ServerMessage::RunFinished {
+                info: info.clone(),
+                changed_files: vec![],
+            },
+            ServerMessage::RunList { runs: vec![info] },
+            ServerMessage::RunLogChunk {
+                id: String::new(),
+                offset: 0,
+                next_offset: 0,
+                data: String::new(),
+                eof: true,
+                running: false,
+            },
+            ServerMessage::RunStopReply {
+                id: String::new(),
+                stopped: false,
+            },
+            ServerMessage::Error {
+                message: String::new(),
+            },
+        ];
+        let names: Vec<String> = replies
+            .iter()
+            .map(|r| {
+                variant_name(&rmp_serde::to_vec(r).unwrap())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, RUN.replies);
+    }
+
+    #[tokio::test]
+    async fn a_peer_reply_is_not_a_run_reply() {
+        // The reply set is per protocol: a run conversation skips a peer
+        // reply and waits for its own.
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (_sr, mut sw) = tokio::io::split(server);
+        let peer = ServerMessage::PeerLogReply { entries: vec![] };
+        let run = ServerMessage::RunStopReply {
+            id: "aaaaaaaaaaaa".into(),
+            stopped: true,
+        };
+        codec::encode_server_msg(&mut sw, &peer).await.unwrap();
+        codec::encode_server_msg(&mut sw, &run).await.unwrap();
+        sw.flush().await.unwrap();
+        let (mut cr, _cw) = tokio::io::split(client);
+        let reply = read_reply(&mut cr, &RUN).await.unwrap();
+        assert!(matches!(
+            reply,
+            ServerMessage::RunStopReply { stopped: true, .. }
+        ));
     }
 
     #[tokio::test]
@@ -842,8 +1137,12 @@ mod tests {
         }
         assert!(request.is_none(), "nothing may follow the hello");
         assert_eq!(
-            describe_local_error(&ExchangeError::TooOld(codec::pack_version(0, 2, 1))),
+            describe_local_error(&ExchangeError::TooOld(codec::pack_version(0, 2, 1)), &PEER),
             "the server on this machine is loomtty 0.2.1; peer needs 0.3.0 or newer"
+        );
+        assert_eq!(
+            describe_local_error(&ExchangeError::TooOld(codec::pack_version(0, 3, 0)), &RUN),
+            "the server on this machine is loomtty 0.3.0; run needs 0.4.0 or newer"
         );
     }
 
@@ -868,7 +1167,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(1024);
         drop(server);
         let (mut cr, mut cw) = tokio::io::split(client);
-        let result = exchange(&mut cr, &mut cw, &ClientMessage::PeerList).await;
+        let result = exchange(&mut cr, &mut cw, &PEER, &ClientMessage::PeerList).await;
         assert!(matches!(result, Err(ExchangeError::Handshake(_))));
     }
 
@@ -879,6 +1178,7 @@ mod tests {
         let result = exchange_within(
             &mut cr,
             &mut cw,
+            &PEER,
             &ClientMessage::PeerList,
             Some(Duration::from_millis(50)),
         )
@@ -886,17 +1186,50 @@ mod tests {
         assert!(matches!(result, Err(ExchangeError::TimedOut(_))));
     }
 
+    #[tokio::test]
+    async fn a_conversation_carries_several_requests() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let server_task = tokio::spawn(async move {
+            let (mut sr, mut sw) = tokio::io::split(server);
+            codec::read_client_hello(&mut sr).await.unwrap();
+            write_server_hello(&mut sw, current_version()).await;
+            let mut seen = Vec::new();
+            for n in 0..2u8 {
+                match codec::read_frame(&mut sr).await {
+                    Ok(Frame::ClientMsg(m)) => seen.push(m),
+                    other => panic!("unexpected {other:?}"),
+                }
+                let reply = ServerMessage::RunStopReply {
+                    id: format!("{n}"),
+                    stopped: n == 1,
+                };
+                codec::encode_server_msg(&mut sw, &reply).await.unwrap();
+                sw.flush().await.unwrap();
+            }
+            seen
+        });
+        let (cr, cw) = tokio::io::split(client);
+        let mut conv = Conversation::over(Box::new(cr), Box::new(cw), &RUN, Target::Local, None);
+        conv.handshake().await.unwrap();
+        for n in 0..2 {
+            conv.send(&ClientMessage::RunStop { id: format!("{n}") })
+                .await
+                .unwrap();
+            match conv.recv().await.unwrap() {
+                ServerMessage::RunStopReply { id, .. } => assert_eq!(id, format!("{n}")),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        conv.close().await;
+        assert_eq!(server_task.await.unwrap().len(), 2);
+    }
+
     #[test]
-    fn reply_filter_accepts_only_peer_replies_and_errors() {
-        assert!(is_peer_reply(&ServerMessage::PeerMessages {
-            messages: vec![],
-            remaining: 0,
-            reason: PeerRecvReason::Empty,
-        }));
-        assert!(is_peer_reply(&ServerMessage::Error {
-            message: String::new()
-        }));
-        assert!(!is_peer_reply(&ServerMessage::ServerShutdown));
+    fn ssh_options_keep_quiet_connections_alive() {
+        let joined = SSH_OPTS.join(" ");
+        assert!(joined.contains("ServerAliveInterval=30"));
+        assert!(joined.contains("ServerAliveCountMax=3"));
+        assert!(joined.contains("BatchMode=yes"));
     }
 
     #[test]
@@ -904,7 +1237,7 @@ mod tests {
         let t = ssh_target();
         let refused = "channel 0: open failed: connect failed: Connection refused\r\n\
                        stdio forwarding failed\r\n";
-        let msg = classify_peer_ssh_stderr(refused, &t).unwrap();
+        let msg = classify_forward_ssh_stderr(refused, &t, &PEER).unwrap();
         assert!(
             msg.contains("nothing listens on its 127.0.0.1:7890"),
             "{msg}"
@@ -913,18 +1246,21 @@ mod tests {
 
         let prohibited = "channel 0: open failed: administratively prohibited: open failed\n\
                           stdio forwarding failed\n";
-        let msg = classify_peer_ssh_stderr(prohibited, &t).unwrap();
+        let msg = classify_forward_ssh_stderr(prohibited, &t, &PEER).unwrap();
         assert!(msg.contains("refuses port forwarding"), "{msg}");
+        assert!(msg.contains("for peer to reach"), "{msg}");
+        let msg = classify_forward_ssh_stderr(prohibited, &t, &RUN).unwrap();
+        assert!(msg.contains("for run to reach"), "{msg}");
 
         let auth = "me@build.example: Permission denied (publickey).\n";
-        let msg = classify_peer_ssh_stderr(auth, &t).unwrap();
+        let msg = classify_forward_ssh_stderr(auth, &t, &PEER).unwrap();
         assert!(
             msg.starts_with("ssh to build failed: permission denied"),
             "{msg}"
         );
 
-        assert!(classify_peer_ssh_stderr("", &t).is_none());
-        assert!(classify_peer_ssh_stderr("some banner\n", &t).is_none());
+        assert!(classify_forward_ssh_stderr("", &t, &PEER).is_none());
+        assert!(classify_forward_ssh_stderr("some banner\n", &t, &PEER).is_none());
     }
 
     #[test]
@@ -953,7 +1289,8 @@ mod tests {
             describe_ssh_error(
                 &ExchangeError::SshGaveUp,
                 &ssh_target(),
-                "banner exchange: Connection to UNKNOWN port -1: Connection refused"
+                "banner exchange: Connection to UNKNOWN port -1: Connection refused",
+                &PEER
             )
             .starts_with("ssh to build failed: connection refused")
         );
@@ -967,13 +1304,14 @@ mod tests {
             describe_ssh_error(
                 &e,
                 &t,
-                "debug noise\nkex_exchange_identification: read: reset\n"
+                "debug noise\nkex_exchange_identification: read: reset\n",
+                &PEER
             ),
             "ssh to build failed: kex_exchange_identification: read: reset"
         );
         // Win32-OpenSSH's sshd closes a refused forward without a word:
         // a silent EOF before the hello means nothing listens there.
-        let msg = describe_ssh_error(&e, &t, "");
+        let msg = describe_ssh_error(&e, &t, "", &PEER);
         assert!(
             msg.contains("ssh reached build but nothing listens on its 127.0.0.1:7890"),
             "{msg}"
@@ -983,15 +1321,30 @@ mod tests {
             "bad server hello",
         ));
         assert!(
-            describe_ssh_error(&garbled, &t, "").starts_with("no loomtty-server answered at build")
+            describe_ssh_error(&garbled, &t, "", &PEER)
+                .starts_with("no loomtty-server answered at build")
         );
         assert_eq!(
-            describe_ssh_error(&ExchangeError::ClosedBeforeReply, &t, ""),
+            describe_ssh_error(&ExchangeError::ClosedBeforeReply, &t, "", &PEER),
             CLOSED_BEFORE_REPLY
         );
         assert_eq!(
-            describe_ssh_error(&ExchangeError::TooOld(codec::pack_version(0, 2, 0)), &t, ""),
+            describe_ssh_error(
+                &ExchangeError::TooOld(codec::pack_version(0, 2, 0)),
+                &t,
+                "",
+                &PEER
+            ),
             "the server at build (me@build.example) is loomtty 0.2.0; peer needs 0.3.0 or newer"
+        );
+        assert_eq!(
+            describe_ssh_error(
+                &ExchangeError::TooOld(codec::pack_version(0, 3, 0)),
+                &t,
+                "",
+                &RUN
+            ),
+            "the server at build (me@build.example) is loomtty 0.3.0; run needs 0.4.0 or newer"
         );
     }
 }

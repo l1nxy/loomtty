@@ -276,3 +276,13 @@ static_dir = ""
 # (sending to another machine is refused until it is set).
 [peer]
 host = ""
+
+# Commands started with `loomtty run` (server side). `session` is where
+# their panes open when the caller names none: a temporary session that
+# is never saved and is skipped when a client picks a session to attach
+# to. `keep_days` is how long finished runs' logs and records are kept.
+# Per-host `--tree` targets go in [remote.hosts.repos.<name>] on the
+# calling machine; see docs/reference/configuration.md.
+[run]
+session = "jobs"
+keep_days = 7

@@ -52,7 +52,16 @@ pub(crate) struct Session {
     pub(crate) pty_notify: Option<loom_term::pty::PtyOutputNotify>,
     /// Whether the last call to process_pty_and_damage() drained any PTY data.
     pub(crate) last_tick_had_pty_data: bool,
+    /// Temporary session holding `loomtty run` panes (the `[run] session`):
+    /// never restored or saved, no default shell pane, skipped by agent
+    /// detection and by automatic session picks, removed with its last
+    /// pane and created again on demand.
+    pub(crate) ephemeral: bool,
 }
+
+/// Columns of a run pane in an ephemeral session. Each run gets its own
+/// fixed-width column, so parallel runs never resize each other.
+pub(crate) const RUN_PANE_COLS: u16 = 200;
 
 impl Session {
     pub(crate) fn new(
@@ -87,7 +96,60 @@ impl Session {
             last_title: HashMap::new(),
             pty_notify: None,
             last_tick_had_pty_data: false,
+            ephemeral: false,
         }
+    }
+
+    /// Open a `loomtty run` pane for `command` in a new column to the right
+    /// of the active one. In an ephemeral session the column is fixed at
+    /// [`RUN_PANE_COLS`] columns; otherwise it follows the session's
+    /// normal sizing policy, like any new pane.
+    pub(crate) fn create_run_pane(
+        &mut self,
+        next_pane_id: &mut u64,
+        clients: &mut HashMap<u64, ClientState>,
+        command: &loom_term::run::RunCommand,
+    ) -> Result<u64> {
+        let vw = self.workspaces.view_size.width;
+        let vh = self.workspaces.view_size.height;
+        let (_, _, cw, ch) = Self::effective_dims_from(clients, &self.session_name);
+        let fixed_px = f32::from(RUN_PANE_COLS) * cw + self.pane_inset;
+        let col_width = if self.ephemeral {
+            ColumnWidth::Fixed(f64::from(fixed_px))
+        } else {
+            self.resolved_column_width()
+        };
+        let pane_w = if self.ephemeral {
+            fixed_px
+        } else if self.workspaces.active().columns.is_empty() {
+            vw
+        } else {
+            match col_width {
+                ColumnWidth::Proportion(p) => (vw as f64 * p) as f32,
+                ColumnWidth::Fixed(px) => px as f32,
+            }
+        };
+        let (cols, rows) = self.pane_grid_size_with_cells(pane_w, vh, cw, ch);
+        let id = *next_pane_id;
+        let mut pane = Pane::new_run(id, cols, rows, command, self.pty_notify.clone())?;
+        *next_pane_id += 1;
+        pane.set_cell_size(cw, ch);
+        pane.init_colors(&self.terminal_colors);
+        self.panes.insert(id, pane);
+        self.generation.insert(id, 0);
+        let ws = self.workspaces.active_mut();
+        ws.add_column_right(id, col_width);
+        if self.ephemeral {
+            // The first column always starts at full width; pin it too.
+            for col in &mut ws.columns {
+                if col.tiles.iter().any(|t| t.pane_id == id) {
+                    col.width = col_width;
+                    col.preset_width_idx = None;
+                }
+            }
+        }
+        Self::mark_full_damage(clients, &self.session_name, id);
+        Ok(id)
     }
 
     /// Mark a pane as fully damaged for all clients in this session.
@@ -368,6 +430,23 @@ impl Session {
             "resize_all_panes: viewport={vw}x{vh} cell={cw}x{ch} inset={}",
             self.pane_inset
         );
+        if self.ephemeral {
+            // Run columns keep RUN_PANE_COLS columns whatever the cell
+            // width of whoever watches: a reflow would cost log lines.
+            let run_px = f32::from(RUN_PANE_COLS) * cw + self.pane_inset;
+            for ws in &mut self.workspaces.workspaces {
+                for col in &mut ws.columns {
+                    let holds_run = col
+                        .tiles
+                        .iter()
+                        .any(|t| self.panes.get(&t.pane_id).is_some_and(|p| p.is_run_pane()));
+                    if holds_run {
+                        col.width = ColumnWidth::Fixed(f64::from(run_px));
+                        col.set_rendered_width(run_px);
+                    }
+                }
+            }
+        }
         for ws in &self.workspaces.workspaces {
             let inner_vw = ws.inner_viewport_width();
             for col in &ws.columns {
@@ -500,6 +579,9 @@ impl Session {
     }
 
     pub(crate) fn save_session(&self) -> Result<()> {
+        if self.ephemeral {
+            return Ok(());
+        }
         let layout = self.layout_state();
         let state = SessionState {
             name: self.session_name.clone(),
@@ -554,6 +636,10 @@ impl Session {
     }
 
     pub(crate) fn autosave_if_due(&mut self, now: Instant) {
+        if self.ephemeral {
+            self.session_dirty = false;
+            return;
+        }
         if !self.autosave_due_at(now) || self.panes.is_empty() {
             return;
         }
@@ -800,6 +886,9 @@ impl Session {
     }
 
     /// Check for exited panes and clean them up. Returns list of closed pane IDs.
+    ///
+    /// Run panes are left alone: the run takes their final output first and
+    /// then removes them itself (`Server::poll_run`).
     pub(crate) fn cleanup_exited_panes(
         &mut self,
         clients: &mut HashMap<u64, ClientState>,
@@ -807,7 +896,7 @@ impl Session {
         let dead: Vec<u64> = self
             .panes
             .iter()
-            .filter(|(_, p)| p.is_exited())
+            .filter(|(_, p)| p.is_exited() && !p.is_run_pane())
             .map(|(id, _)| *id)
             .collect();
         let mut result = Vec::with_capacity(dead.len());
@@ -916,6 +1005,7 @@ mod tests {
             flow: Default::default(),
             stall: Default::default(),
             flow_acked: None,
+            peer_version: loom_protocol::codec::MIN_RUN_VERSION,
         }
     }
 

@@ -31,11 +31,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(windows)]
 const PIPE_BUSY_RETRY: Duration = Duration::from_secs(1);
 
-/// How long the local server gets to lend a pooled connection before the
-/// command connects directly. A new one takes an ssh connect (at most 10 s,
-/// see `loom_ssh::SSH_OPTS`) and the remote's hello; the server gives up
-/// on those after 20 s.
+/// How long the local server gets to lend a pooled connection (from
+/// `RelayOpen` to `RelayReady`) before the command connects directly. A
+/// new one takes an ssh connect (at most 10 s, see `loom_ssh::SSH_OPTS`)
+/// and the remote's hello; the server gives up on those after 20 s.
 const RELAY_OPEN_LIMIT: Duration = Duration::from_secs(25);
+
+/// How long connecting to the local server and its hello may take before
+/// the pool is skipped: a healthy server answers in milliseconds, so a
+/// stuck one costs this, not [`RELAY_OPEN_LIMIT`].
+const LOCAL_HELLO_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long `RelayClose` gets to reach the local server.
 const RELAY_CLOSE_LIMIT: Duration = Duration::from_secs(1);
@@ -242,7 +247,10 @@ impl Conversation {
     /// `[run] pool` is on (see [`use_pool`]) and a local server of 0.5.0 or newer is running
     /// (it is not started for this). If that fails in any way the command
     /// connects with its own ssh, as without the pool, and errors (ssh's
-    /// included) come from that connection.
+    /// included) come from that connection. The pool attempt has its own
+    /// limits, outside the caller's deadline: [`LOCAL_HELLO_LIMIT`] for a
+    /// local server that does not answer, [`RELAY_OPEN_LIMIT`] for the
+    /// connection it lends.
     pub(crate) async fn connect(
         target: &Target,
         proto: &'static Protocol,
@@ -291,20 +299,19 @@ impl Conversation {
     /// Borrow a connection to `t` from the local server's pool; `None`
     /// when that does not work out.
     async fn through_pool(t: &SshTarget, proto: &'static Protocol) -> Option<Conversation> {
-        let attempt = async {
-            let stream = connect_local().await.ok()?;
-            let (reader, writer) = tokio::io::split(stream);
-            Self::relay(Box::new(reader), Box::new(writer), t, proto).await
-        };
-        tokio::time::timeout(RELAY_OPEN_LIMIT, attempt)
+        let stream = tokio::time::timeout(LOCAL_HELLO_LIMIT, connect_local())
             .await
-            .ok()
-            .flatten()
+            .ok()?
+            .ok()?;
+        let (reader, writer) = tokio::io::split(stream);
+        Self::relay(Box::new(reader), Box::new(writer), t, proto).await
     }
 
     /// Hello to the local server over `reader` / `writer`, then
     /// `RelayOpen` for `t`. `None` for a server older than 0.5.0, an
-    /// `Error` reply or a failed connection.
+    /// `Error` reply, a failed connection, or no answer in time
+    /// ([`LOCAL_HELLO_LIMIT`] for the hello, [`RELAY_OPEN_LIMIT`] for
+    /// `RelayReady`).
     async fn relay(
         reader: BoxRead,
         writer: BoxWrite,
@@ -312,16 +319,23 @@ impl Conversation {
         proto: &'static Protocol,
     ) -> Option<Conversation> {
         let mut conv = Self::over(reader, writer, proto, Target::Ssh(t.clone()), None);
-        handshake(&mut conv.reader, &mut conv.writer, &RELAY)
-            .await
-            .ok()?;
+        within(
+            Some(LOCAL_HELLO_LIMIT),
+            handshake(&mut conv.reader, &mut conv.writer, &RELAY),
+        )
+        .await
+        .ok()?;
         let open = ClientMessage::RelayOpen {
             host: t.host.clone(),
             port: t.port,
             ssh_port: t.ssh_port,
         };
-        send_msg(&mut conv.writer, &open).await.ok()?;
-        match read_reply(&mut conv.reader, &RELAY).await.ok()? {
+        let opened = within(Some(RELAY_OPEN_LIMIT), async {
+            send_msg(&mut conv.writer, &open).await?;
+            read_reply(&mut conv.reader, &RELAY).await
+        })
+        .await;
+        match opened.ok()? {
             ServerMessage::RelayReady { version } => {
                 conv.relayed = Some(version);
                 Some(conv)
@@ -1395,10 +1409,28 @@ pub(crate) mod tests {
         Option<Conversation>,
         tokio::task::JoinHandle<Vec<ClientMessage>>,
     ) {
+        relay_fake_with(Some(local_version), reply, proto).await
+    }
+
+    /// [`relay_fake`]; a `local_version` of `None` never answers the hello.
+    async fn relay_fake_with(
+        local_version: Option<u32>,
+        reply: Option<ServerMessage>,
+        proto: &'static Protocol,
+    ) -> (
+        Option<Conversation>,
+        tokio::task::JoinHandle<Vec<ClientMessage>>,
+    ) {
         let (client, server) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(async move {
             let (mut sr, mut sw) = tokio::io::split(server);
             codec::read_client_hello(&mut sr).await.unwrap();
+            let Some(local_version) = local_version else {
+                // Hold the connection until the client gives up.
+                let mut rest = Vec::new();
+                let _ = sr.read_to_end(&mut rest).await;
+                return Vec::new();
+            };
             write_server_hello(&mut sw, local_version).await;
             let mut seen = Vec::new();
             while let Ok(Frame::ClientMsg(m)) = codec::read_frame(&mut sr).await {
@@ -1483,5 +1515,33 @@ pub(crate) mod tests {
         let (conv, server) = relay_fake(current_version(), Some(refused), &RUN).await;
         assert!(conv.is_none());
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_server_that_does_not_answer_is_given_up_on() {
+        // No hello: given up after the short limit.
+        let started = tokio::time::Instant::now();
+        let (conv, server) = relay_fake_with(None, None, &RUN).await;
+        assert!(conv.is_none());
+        let waited = started.elapsed();
+        assert!(
+            waited >= LOCAL_HELLO_LIMIT && waited < Duration::from_secs(3),
+            "{waited:?}"
+        );
+        assert!(server.await.unwrap().is_empty());
+
+        // A hello but no answer to RelayOpen: the long limit.
+        let started = tokio::time::Instant::now();
+        let (conv, server) = relay_fake(current_version(), None, &RUN).await;
+        assert!(conv.is_none());
+        let waited = started.elapsed();
+        assert!(
+            waited >= RELAY_OPEN_LIMIT && waited < Duration::from_secs(26),
+            "{waited:?}"
+        );
+        assert!(matches!(
+            &server.await.unwrap()[..],
+            [ClientMessage::RelayOpen { .. }]
+        ));
     }
 }

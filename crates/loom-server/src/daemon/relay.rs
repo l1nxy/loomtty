@@ -13,7 +13,8 @@
 //!   have left a request behind (a run's waiter on the remote), so its
 //!   connection is closed instead.
 //! - An idle connection is pinged before it is lent again; no `Pong`
-//!   within [`PING_LIMIT`] and it is closed and the next one tried.
+//!   within [`PING_LIMIT`] and it is closed with the host's other idle
+//!   ones (they most likely died together), and a new one is opened.
 //! - An idle connection closes after [`IDLE_CLOSE`] (a one-shot timer per
 //!   connection; nothing wakes up while the pool is idle). Frames it
 //!   receives while idle are dropped; a remote that hangs up removes it.
@@ -196,15 +197,29 @@ impl Pool {
     /// Lend a connection to `target`: an idle one that answers a ping, or
     /// a new one.
     pub(crate) async fn lend(&self, target: &RelayTarget) -> Result<Lent, String> {
-        while let Some(idle) = self.take_idle(target) {
+        if let Some(idle) = self.take_idle(target) {
             idle.timer.abort();
             if let Some(lent) = ping(idle.conn).await {
                 return Ok(lent);
             }
+            // The others most likely died with it (sleep, a network
+            // change): close them without a ping each.
+            let dead = self.take_all_idle(target);
+            log::info!(
+                "relay: a pooled connection to {} did not answer; closing it and {} more idle",
+                target.host,
+                dead.len()
+            );
+            for idle in dead {
+                idle.timer.abort();
+            }
         }
         let slot = self.reserve(target)?;
         match tokio::time::timeout(OPEN_LIMIT, self.open(slot)).await {
-            Ok(Ok(lent)) => Ok(lent),
+            Ok(Ok(lent)) => {
+                log::info!("relay: opened a connection to {}", target.host);
+                Ok(lent)
+            }
             Ok(Err(e)) => Err(format!("relay: cannot connect to {}: {e}", target.host)),
             Err(_) => Err(format!(
                 "relay: no answer from {} within {} s",
@@ -244,6 +259,15 @@ impl Pool {
 
     fn take_idle(&self, target: &RelayTarget) -> Option<Idle> {
         self.0.hosts.lock().unwrap().get_mut(target)?.idle.pop()
+    }
+
+    /// Every idle connection to `target`; drop them outside the lock.
+    fn take_all_idle(&self, target: &RelayTarget) -> Vec<Idle> {
+        let mut hosts = self.0.hosts.lock().unwrap();
+        hosts
+            .get_mut(target)
+            .map(|host| std::mem::take(&mut host.idle))
+            .unwrap_or_default()
     }
 
     /// Close the idle connection `id`, if it is still idle.
@@ -728,6 +752,34 @@ mod tests {
         assert_eq!(remotes.opened.load(Ordering::SeqCst), 2);
         assert_eq!(pool.counts(&target()), (1, 0));
         eventually(|| remotes.closed.load(Ordering::SeqCst) == 1).await;
+        drop(lent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_dead_idle_connection_closes_the_others_without_a_ping() {
+        let remotes = Arc::new(Remotes::default());
+        let pool = Pool::new(fake(&remotes));
+        let lent: Vec<_> = vec![
+            pool.lend(&target()).await.unwrap(),
+            pool.lend(&target()).await.unwrap(),
+            pool.lend(&target()).await.unwrap(),
+        ];
+        for l in lent {
+            pool.give_back(l);
+        }
+        assert_eq!(pool.counts(&target()), (3, 3));
+        remotes.silent.store(true, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let lent = pool.lend(&target()).await.unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited >= PING_LIMIT && waited < PING_LIMIT * 2,
+            "{waited:?}"
+        );
+        assert_eq!(remotes.pings.load(Ordering::SeqCst), 1);
+        assert_eq!(remotes.opened.load(Ordering::SeqCst), 4);
+        assert_eq!(pool.counts(&target()), (1, 0));
+        eventually(|| remotes.closed.load(Ordering::SeqCst) == 3).await;
         drop(lent);
     }
 

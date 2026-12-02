@@ -76,6 +76,7 @@ winres = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 # ── Linux packaging (cargo-nfpm → .deb / .rpm) ──────────────────────────
 # Build natively, then package from the workspace root:

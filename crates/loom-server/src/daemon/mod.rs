@@ -3,6 +3,7 @@ mod connection;
 mod damage;
 #[cfg(test)]
 mod kcp_tests;
+mod relay;
 pub(crate) mod server;
 pub(crate) mod session;
 mod tick;
@@ -267,6 +268,8 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
     // respawn over.
     let _exited_guard = SetOnDrop(ds.server_exited);
     let input_notify = ds.input_notify;
+    // Connections lent to `loomtty run` / `runs` / `peer` (`RelayOpen`).
+    let pool = relay::Pool::new(relay::ssh_opener());
     #[cfg(unix)]
     let listener = ds.listener;
     #[cfg(windows)]
@@ -383,7 +386,7 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
                     let client_shutdown = shutdown.clone();
                     let client_input_notify = input_notify.clone();
                     let (reader, writer) = stream.into_split();
-                    tokio::spawn(connection::handle_client(reader, writer, state, client_shutdown, client_input_notify));
+                    tokio::spawn(connection::handle_local_client(reader, writer, state, client_shutdown, client_input_notify, pool.clone()));
                 }
                 result = tcp_accept(&tcp_listener) => {
                     let (stream, addr) = match result {
@@ -461,12 +464,13 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
             let client_shutdown = shutdown.clone();
             let client_input_notify = input_notify.clone();
             let (reader, writer) = tokio::io::split(connected);
-            tokio::spawn(connection::handle_client(
+            tokio::spawn(connection::handle_local_client(
                 reader,
                 writer,
                 state,
                 client_shutdown,
                 client_input_notify,
+                pool.clone(),
             ));
         }
     }

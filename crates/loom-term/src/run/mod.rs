@@ -254,6 +254,38 @@ pub fn prepare_run_command(
     })
 }
 
+/// Start `command` without a terminal (`loomtty run --pipe`): stdin is the
+/// null device, stdout and stderr are pipes (take them with
+/// [`ChildTree::child_mut`]). The child gets the base environment a run
+/// pane's child gets (see [`child_env_var`]) without the terminal
+/// variables, then `command.env`. On Windows it is started without a
+/// console window.
+pub fn spawn_piped(command: &RunCommand) -> std::io::Result<ChildTree> {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(&command.program);
+    cmd.args(&command.args)
+        .current_dir(&command.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // The registry-based environment of portable-pty, as in a pane.
+        let base = portable_pty::CommandBuilder::new(&command.program);
+        cmd.env_clear();
+        for (key, value) in base.iter_full_env_as_str() {
+            cmd.env(key, value);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    for (key, value) in &command.env {
+        cmd.env(key, value);
+    }
+    ChildTree::spawn(&mut cmd)
+}
+
 /// PATH entries in order, skipping empty ones; relative entries are taken
 /// relative to `cwd`.
 fn path_dirs(path: Option<&OsStr>, cwd: &Path) -> Vec<PathBuf> {

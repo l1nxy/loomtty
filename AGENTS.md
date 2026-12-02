@@ -87,6 +87,10 @@ DAG (no cycles).
   resolution (XDG on Unix). Consumed by both binaries.
 - **`loom-session`** — session persistence and agent-aware restore via atomic
   file writes.
+- **`loom-ssh`** — the `ssh -W` stdio tunnel, the ssh options of a control
+  connection and the validation of ssh destinations; shared by the client
+  (remote sessions, `run` / `runs` / `peer`) and the server's connection
+  pool for those commands.
 - **`loom-procinfo`** — cross-platform foreground-process detection per PTY;
   drives agent detection and cwd probing.
 - **`loom-plugin`** — sandboxed Lua 5.4 plugin engine (`loom.on` event API),

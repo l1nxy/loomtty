@@ -6,6 +6,7 @@ mod peer;
 mod restore;
 mod run;
 mod run_log;
+mod run_pipe;
 mod run_tree;
 mod session_mgmt;
 mod template;
@@ -634,7 +635,9 @@ impl Server {
             ClientMessage::RunStart { .. }
             | ClientMessage::RunQuery { .. }
             | ClientMessage::RunLogRead { .. }
-            | ClientMessage::RunStop { .. } => {
+            | ClientMessage::RunStop { .. }
+            | ClientMessage::RunWait { .. }
+            | ClientMessage::RunPipeRead { .. } => {
                 self.handle_run(msg, client_id, &mut responses);
             }
 
@@ -665,6 +668,19 @@ impl Server {
             ClientMessage::KillServer => {
                 responses.push(ServerResponse::ShutdownServer);
             }
+            // The local socket's control clients have these served by the
+            // connection pool (`daemon::relay`) before they get here.
+            ClientMessage::RelayOpen { .. } => {
+                responses.push(ServerResponse::SendToClient(
+                    client_id,
+                    ServerMessage::Error {
+                        message: "relay: only control clients of the local socket can borrow \
+                                  a pooled connection"
+                            .to_string(),
+                    },
+                ));
+            }
+            ClientMessage::RelayClose => {}
             ClientMessage::Ping {
                 seq,
                 client_time_us,

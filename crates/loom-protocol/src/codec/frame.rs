@@ -220,6 +220,56 @@ pub async fn read_frame_reuse<R: AsyncRead + Unpin>(
     decode_frame(tag, payload)
 }
 
+/// Read one frame without decoding it: the header and payload exactly as
+/// they came, for relaying. The same per-tag size limits as
+/// [`read_frame`] apply.
+pub async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let (tag, len) = read_frame_header(reader).await?;
+    let mut frame = Vec::with_capacity(5 + len as usize);
+    frame.push(tag);
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.resize(5 + len as usize, 0);
+    reader.read_exact(&mut frame[5..]).await?;
+    Ok(frame)
+}
+
+/// The variant name of an encoded `ClientMessage` / `ServerMessage`
+/// payload, without decoding the rest. rmp-serde writes a unit variant as
+/// its name (a string) and any other variant as a one-entry map keyed by
+/// its name.
+pub fn variant_name(payload: &[u8]) -> Option<&str> {
+    let (&marker, rest) = payload.split_first()?;
+    let rest = match marker {
+        // fixmap with one entry
+        0x81 => rest,
+        // map16 / map32 with one entry
+        0xde if rest.get(..2)? == [0, 1] => &rest[2..],
+        0xdf if rest.get(..4)? == [0, 0, 0, 1] => &rest[4..],
+        _ => payload,
+    };
+    msgpack_str(rest)
+}
+
+/// A MessagePack string (fixstr / str8 / str16 / str32) at the start of
+/// `bytes`.
+fn msgpack_str(bytes: &[u8]) -> Option<&str> {
+    let (&marker, rest) = bytes.split_first()?;
+    let (len, rest) = match marker {
+        0xa0..=0xbf => (usize::from(marker & 0x1f), rest),
+        0xd9 => (usize::from(*rest.first()?), &rest[1..]),
+        0xda => {
+            let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?);
+            (usize::from(len), &rest[2..])
+        }
+        0xdb => {
+            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+            (usize::try_from(len).ok()?, &rest[4..])
+        }
+        _ => return None,
+    };
+    std::str::from_utf8(rest.get(..len)?).ok()
+}
+
 async fn read_frame_payload<R: AsyncRead + Unpin>(reader: &mut R, len: u32) -> io::Result<Vec<u8>> {
     let mut payload = vec![0u8; len as usize];
     reader.read_exact(&mut payload).await?;

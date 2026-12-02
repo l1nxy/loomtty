@@ -641,6 +641,7 @@ mod tests {
         let c = LoomConfig::default();
         assert_eq!(c.run.session, "jobs");
         assert_eq!(c.run.keep_days, 7);
+        assert!(c.run.pool);
         assert!(c.validate().is_ok());
 
         let cfg: LoomConfig =
@@ -651,6 +652,9 @@ mod tests {
 
         let cfg: LoomConfig = toml::from_str("[run]\nkeep_days = 30\n").unwrap();
         assert_eq!(cfg.run.session, "jobs");
+        assert!(cfg.run.pool);
+        let cfg: LoomConfig = toml::from_str("[run]\npool = false\n").unwrap();
+        assert!(!cfg.run.pool);
 
         type Mutate = fn(&mut LoomConfig);
         let cases: &[(&str, Mutate)] = &[

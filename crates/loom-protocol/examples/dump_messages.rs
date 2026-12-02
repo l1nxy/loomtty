@@ -69,6 +69,9 @@ fn main() {
     tracer
         .trace_simple_type::<RunLogRange>()
         .expect("trace RunLogRange");
+    tracer
+        .trace_simple_type::<RunStream>()
+        .expect("trace RunStream");
     let registry = tracer.registry().expect("registry complete");
 
     let payload = match which.as_str() {
@@ -573,6 +576,7 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
                         dir: "/builds/project/feat-run".into(),
                         commit: "0123456789abcdef0123456789abcdef01234567".into(),
                     }),
+                    pipe: Some(false),
                 },
                 wait: true,
             },
@@ -583,6 +587,7 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
               session: "",
               timeoutMs: 3600000n,
               tree: { repo: "/src/project", dir: "/builds/project/feat-run", commit: "0123456789abcdef0123456789abcdef01234567" },
+              pipe: false,
             }, wait: true }"#,
         ),
         (
@@ -621,6 +626,37 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
                 id: "k3f9a2b8c1d0".into(),
             },
             r#"{ tag: "RunStop", id: "k3f9a2b8c1d0" }"#,
+        ),
+        (
+            "RunWait",
+            ClientMessage::RunWait {
+                id: "k3f9a2b8c1d0".into(),
+            },
+            r#"{ tag: "RunWait", id: "k3f9a2b8c1d0" }"#,
+        ),
+        (
+            "RelayOpen",
+            ClientMessage::RelayOpen {
+                host: "me@build.example".into(),
+                port: 7890,
+                ssh_port: 22,
+            },
+            r#"{ tag: "RelayOpen", host: "me@build.example", port: 7890, sshPort: 22 }"#,
+        ),
+        (
+            "RelayClose",
+            ClientMessage::RelayClose,
+            r#"{ tag: "RelayClose" }"#,
+        ),
+        (
+            "RunPipeRead",
+            ClientMessage::RunPipeRead {
+                id: "k3f9a2b8c1d0".into(),
+                stream: RunStream::Stderr,
+                offset: 4096,
+                max_bytes: 524_288,
+            },
+            r#"{ tag: "RunPipeRead", id: "k3f9a2b8c1d0", stream: { tag: "Stderr" }, offset: 4096n, maxBytes: 524288 }"#,
         ),
     ];
 
@@ -884,6 +920,10 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
                     output_lines: 1234,
                     truncated: false,
                     message: String::new(),
+                    streams: Some(RunStreams {
+                        stdout_bytes: 41,
+                        stderr_bytes: 0,
+                    }),
                 },
                 changed_files: vec![" M Cargo.lock".into()],
             },
@@ -901,6 +941,7 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
               outputLines: 1234n,
               truncated: false,
               message: "",
+              streams: { stdoutBytes: 41n, stderrBytes: 0n },
             }, changedFiles: [" M Cargo.lock"] }"#,
         ),
         (
@@ -920,6 +961,7 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
                     output_lines: 0,
                     truncated: false,
                     message: String::new(),
+                    streams: Some(RunStreams::default()),
                 }],
             },
             r#"{ tag: "RunList", runs: [{
@@ -936,6 +978,7 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
               outputLines: 0n,
               truncated: false,
               message: "",
+              streams: { stdoutBytes: 0n, stderrBytes: 0n },
             }] }"#,
         ),
         (
@@ -957,6 +1000,24 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
                 stopped: false,
             },
             r#"{ tag: "RunStopReply", id: "k3f9a2b8c1d0", stopped: false }"#,
+        ),
+        (
+            "RelayReady",
+            ServerMessage::RelayReady {
+                version: 0x0005_0000,
+            },
+            r#"{ tag: "RelayReady", version: 327680 }"#,
+        ),
+        (
+            "RunPipeChunk (raw bytes)",
+            ServerMessage::RunPipeChunk {
+                id: "k3f9a2b8c1d0".into(),
+                stream: RunStream::Stdout,
+                offset: 0,
+                data: vec![0x61, 0xff, 0x0a],
+                eof: true,
+            },
+            r#"{ tag: "RunPipeChunk", id: "k3f9a2b8c1d0", stream: { tag: "Stdout" }, offset: 0n, data: new Uint8Array([0x61, 0xff, 0x0a]), eof: true }"#,
         ),
     ];
     cases

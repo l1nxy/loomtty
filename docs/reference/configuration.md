@@ -373,17 +373,20 @@ restart the two disagree about which senders are local.)
 
 ## `[run]`
 
-Server-side settings for commands started with `loomtty run`.
+Settings for commands started with `loomtty run`. `session` and `keep_days`
+are read by the server; `pool` by the command line on every call.
 
 | Key | Type | Default | Description |
 | --- | ---- | ------- | ----------- |
 | `session` | string | `"jobs"` | Session the run panes open in when the caller names none. Same rule as session names. It is a temporary session: never saved or restored, and skipped when a client picks a session to attach to automatically (`loomtty attach jobs` opens it). |
 | `keep_days` | int | `7` | Days to keep the logs and records of finished runs. Min `1`. |
+| `pool` | bool | `true` | `loomtty run`, `runs` and `peer` reach remote hosts through the local server's connection pool, which keeps ssh connections open between commands (see [Running commands](/guide/run#connection-pool)). `false`: each command opens its own ssh connection. |
 
 ```toml
 [run]
 session = "jobs"
 keep_days = 7
+pool = true
 ```
 
 ## `[keys]`

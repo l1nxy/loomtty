@@ -120,6 +120,10 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "RunQuery", ordinal: 54, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "option", of: { kind: "str" } } }, { name: "limit", jsName: "limit", type: { kind: "u32" } }, ] } },
     { name: "RunLogRead", ordinal: 55, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "range", jsName: "range", type: { kind: "ref", name: "RunLogRange" } }, ] } },
     { name: "RunStop", ordinal: 56, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, ] } },
+    { name: "RunWait", ordinal: 57, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, ] } },
+    { name: "RelayOpen", ordinal: 58, shape: { kind: "struct", fields: [{ name: "host", jsName: "host", type: { kind: "str" } }, { name: "port", jsName: "port", type: { kind: "u16" } }, { name: "ssh_port", jsName: "sshPort", type: { kind: "u16" } }, ] } },
+    { name: "RelayClose", ordinal: 59, shape: { kind: "unit-struct" } },
+    { name: "RunPipeRead", ordinal: 60, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "stream", jsName: "stream", type: { kind: "ref", name: "RunStream" } }, { name: "offset", jsName: "offset", type: { kind: "u64" } }, { name: "max_bytes", jsName: "maxBytes", type: { kind: "u32" } }, ] } },
   ] },
   ColumnState: { kind: "struct", fields: [
     { name: "tiles", jsName: "tiles", type: { kind: "seq", of: { kind: "ref", name: "TileState" } } },
@@ -220,6 +224,7 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "output_lines", jsName: "outputLines", type: { kind: "u64" } },
     { name: "truncated", jsName: "truncated", type: { kind: "bool" } },
     { name: "message", jsName: "message", type: { kind: "str" } },
+    { name: "streams", jsName: "streams", type: { kind: "option", of: { kind: "ref", name: "RunStreams" } } },
   ] },
   RunLogRange: { kind: "enum", variants: [
     { name: "Bytes", ordinal: 0, shape: { kind: "struct", fields: [{ name: "offset", jsName: "offset", type: { kind: "u64" } }, { name: "max_bytes", jsName: "maxBytes", type: { kind: "u32" } }, ] } },
@@ -232,6 +237,7 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "session", jsName: "session", type: { kind: "str" } },
     { name: "timeout_ms", jsName: "timeoutMs", type: { kind: "option", of: { kind: "u64" } } },
     { name: "tree", jsName: "tree", type: { kind: "option", of: { kind: "ref", name: "RunTree" } } },
+    { name: "pipe", jsName: "pipe", type: { kind: "option", of: { kind: "bool" } } },
   ] },
   RunState: { kind: "enum", variants: [
     { name: "Preparing", ordinal: 0, shape: { kind: "unit-struct" } },
@@ -239,6 +245,14 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "Draining", ordinal: 2, shape: { kind: "unit-struct" } },
     { name: "Finishing", ordinal: 3, shape: { kind: "unit-struct" } },
     { name: "Finished", ordinal: 4, shape: { kind: "unit-struct" } },
+  ] },
+  RunStream: { kind: "enum", variants: [
+    { name: "Stdout", ordinal: 0, shape: { kind: "unit-struct" } },
+    { name: "Stderr", ordinal: 1, shape: { kind: "unit-struct" } },
+  ] },
+  RunStreams: { kind: "struct", fields: [
+    { name: "stdout_bytes", jsName: "stdoutBytes", type: { kind: "u64" } },
+    { name: "stderr_bytes", jsName: "stderrBytes", type: { kind: "u64" } },
   ] },
   RunTree: { kind: "struct", fields: [
     { name: "repo", jsName: "repo", type: { kind: "str" } },
@@ -284,6 +298,8 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "RunList", ordinal: 35, shape: { kind: "struct", fields: [{ name: "runs", jsName: "runs", type: { kind: "seq", of: { kind: "ref", name: "RunInfo" } } }, ] } },
     { name: "RunLogChunk", ordinal: 36, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "offset", jsName: "offset", type: { kind: "u64" } }, { name: "next_offset", jsName: "nextOffset", type: { kind: "u64" } }, { name: "data", jsName: "data", type: { kind: "str" } }, { name: "eof", jsName: "eof", type: { kind: "bool" } }, { name: "running", jsName: "running", type: { kind: "bool" } }, ] } },
     { name: "RunStopReply", ordinal: 37, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "stopped", jsName: "stopped", type: { kind: "bool" } }, ] } },
+    { name: "RelayReady", ordinal: 38, shape: { kind: "struct", fields: [{ name: "version", jsName: "version", type: { kind: "u32" } }, ] } },
+    { name: "RunPipeChunk", ordinal: 39, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "stream", jsName: "stream", type: { kind: "ref", name: "RunStream" } }, { name: "offset", jsName: "offset", type: { kind: "u64" } }, { name: "data", jsName: "data", type: { kind: "bytes" } }, { name: "eof", jsName: "eof", type: { kind: "bool" } }, ] } },
   ] },
   SessionDetailInfo: { kind: "struct", fields: [
     { name: "name", jsName: "name", type: { kind: "str" } },

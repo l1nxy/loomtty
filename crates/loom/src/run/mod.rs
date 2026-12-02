@@ -4,30 +4,38 @@
 //!
 //! The server owns the run (pane, log, record); this module is the
 //! caller's side: argument checks, resolving hosts, the `--tree` snapshot
-//! and push ([`tree`]), one connection per host held open for the whole
-//! run ([`conv`] over [`crate::rpc`]), and the output ([`render`]).
+//! and push ([`tree`]), the Mutagen sync ([`mutagen`]), one connection per
+//! host held open for the whole run ([`conv`] over [`crate::rpc`]), and
+//! the output ([`render`]). A `--pipe` run's output is written back as
+//! the program wrote it ([`write_raw`]).
 
 mod conv;
+mod mutagen;
+mod pathconv;
 mod render;
 mod tree;
 
 use crate::cli::{RunArgs, RunsCommand};
-use crate::rpc::{self, Conversation, RUN, SshTarget, Target};
+use crate::rpc::{self, Conversation, ExchangeError, RUN, RUN_PIPE, RUN_WAIT, SshTarget, Target};
 use conv::OutputMode;
 use loom_config::config::LoomConfig;
 use loom_config::schema::{RemoteHostConfig, RunRepoConfig};
-use loom_protocol::message::{ClientMessage, RunSpec, RunTree, ServerMessage};
+use loom_protocol::message::{ClientMessage, RunSpec, RunStream, RunTree, ServerMessage};
 use loom_session::run::{RUN_DEFAULT_TAIL_LINES, validate_run_id, validate_tree_cwd};
 pub(crate) use render::EXIT_LOOMTTY;
-use render::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome};
+use render::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome, PipeOutput};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The name that means this machine in `--on` and in addresses.
 pub(crate) const LOCAL: &str = "local";
+
+/// Invalid command-line usage (clap's code).
+const EXIT_USAGE: i32 = 2;
 
 /// Deadline for connecting and for the server's first answer (like
 /// `peer`): covers ssh connect (10 s) and login on a slow link.
@@ -142,6 +150,8 @@ pub(crate) struct HostPlan {
     pub spec: RunSpec,
     /// `--tree`: what to push before starting.
     pub push: Option<tree::Push>,
+    /// The Mutagen session to flush before starting.
+    pub sync: Option<mutagen::Sync>,
 }
 
 /// Where `--tree` comes from, found before anything is written.
@@ -251,11 +261,39 @@ pub(crate) fn plan(
                 session: session.clone(),
                 timeout_ms,
                 tree,
+                pipe: args.pipe.then_some(true),
             },
             push,
+            sync: None,
         });
     }
     Ok(plans)
+}
+
+/// Point each remote plan at the Mutagen session that syncs its working
+/// directory, if any: without `--cwd` the current directory `cwd` is
+/// mapped to the remote one. `resolve` is `ssh -G` (see
+/// [`mutagen::find`]).
+fn apply_syncs(
+    plans: &mut [HostPlan],
+    sessions: &[mutagen::Session],
+    cwd: &Path,
+    cwd_arg: Option<&str>,
+    resolve: &mut impl FnMut(&str, Option<u16>) -> Option<mutagen::HostPort>,
+) {
+    let local = cwd.to_string_lossy();
+    for p in plans {
+        let Target::Ssh(target) = &p.host.target else {
+            continue;
+        };
+        let Some(sync) = mutagen::find(sessions, target, &local, cwd_arg, resolve) else {
+            continue;
+        };
+        if let Some(dir) = &sync.derived_cwd {
+            p.spec.cwd = Some(dir.clone());
+        }
+        p.sync = Some(sync);
+    }
 }
 
 /// Find the repository and the names `--tree` uses.
@@ -334,11 +372,36 @@ fn recovery_lines(address: &str) -> String {
     format!("  loomtty runs log {address}\n  loomtty runs stop {address}")
 }
 
-fn print_recovery(label: &str, address: &str, why: &str) {
-    eprintln!(
+fn print_recovery(pipe: bool, label: &str, address: &str, why: &str) {
+    let text = format!(
         "[{label}] {why}; the run goes on. To read or stop it:\n{}",
         recovery_lines(address)
     );
+    eprintln!("{}", own(pipe, &text));
+}
+
+/// loomtty's own text for stderr. With `--pipe` stderr is the program's,
+/// so each line of ours starts with `loomtty: `.
+fn own(pipe: bool, text: &str) -> String {
+    if !pipe {
+        return text.to_string();
+    }
+    text.lines()
+        .map(|l| {
+            if l.starts_with("loomtty: ") {
+                l.to_string()
+            } else {
+                format!("loomtty: {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Print `error: message` (see [`own`]) and return loomtty's exit code.
+fn fail_run(pipe: bool, message: &str) -> i32 {
+    eprintln!("{}", own(pipe, &format!("error: {message}")));
+    EXIT_LOOMTTY
 }
 
 /// What Ctrl+C prints for a host in `slot`, if anything.
@@ -380,7 +443,17 @@ async fn run_host(
             };
         }
     }
-    let mut conv = match Conversation::connect(&host.target, &RUN).await {
+    let pipe = plan.spec.is_pipe();
+    if let Some(sync) = &plan.sync {
+        match mutagen::sync_before_run(&label, sync, pipe, mutagen::flush, mutagen::conflicts).await
+        {
+            Ok(lines) => lines.iter().for_each(|l| eprintln!("{}", own(pipe, l))),
+            // Running on code that did not arrive is worse than not running.
+            Err(message) => return HostOutcome::Failed { id: None, message },
+        }
+    }
+    let proto = if pipe { &RUN_PIPE } else { &RUN };
+    let mut conv = match Conversation::connect(&host.target, proto).await {
         Ok(c) => c,
         Err(message) => return HostOutcome::Failed { id: None, message },
     };
@@ -394,7 +467,10 @@ async fn run_host(
         mode,
         Some(start_timeout(&host.target)),
         move |id| {
-            eprintln!("[{started_label}] started {id}");
+            // With --pipe stderr is the program's own.
+            if !pipe {
+                eprintln!("[{started_label}] started {id}");
+            }
             if let Ok(mut s) = started_slots.lock() {
                 s[index] = Slot::Started(id.to_string());
             }
@@ -431,10 +507,13 @@ async fn run_host(
             let address = host.address(&id);
             match &outcome {
                 HostOutcome::Failed { message, .. } => print_recovery(
+                    pipe,
                     &label,
                     &address,
                     &format!("lost the connection ({message})"),
                 ),
+                // With --pipe, `pipe_notes` says this.
+                _ if pipe => {}
                 // The run has ended: there is nothing to stop.
                 _ => eprintln!(
                     "[{label}] the run finished but its output could not be read. \
@@ -454,11 +533,9 @@ pub fn run(args: RunArgs, config: &LoomConfig) -> i32 {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("error: cannot start the I/O runtime: {e}");
-            return EXIT_LOOMTTY;
-        }
+        Err(e) => return fail_run(args.pipe, &format!("cannot start the I/O runtime: {e}")),
     };
+    rpc::use_pool(config.run.pool);
     let hosts = config.remote.hosts.clone();
     let code = rt.block_on(run_async(args, hosts));
     // Do not wait for anything still running (a push after Ctrl+C).
@@ -478,17 +555,37 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
         }
     });
 
+    let pipe = args.pipe;
+    let fail = move |message: &str| fail_run(pipe, message);
     let hosts = match resolve_hosts(&args.on, &saved) {
         Ok(h) => h,
         Err(e) => return fail(&e),
     };
+    if pipe && hosts.len() > 1 {
+        // A usage error, like the --pipe conflicts clap reports.
+        eprintln!("{}", own(pipe, "error: --pipe runs on one host at a time"));
+        return EXIT_USAGE;
+    }
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => return fail(&format!("cannot read the current directory: {e}")),
     };
+    let remote = hosts.iter().any(|h| matches!(h.target, Target::Ssh(_)));
+    if remote {
+        let values = args.cwd.iter().chain(&args.argv).map(String::as_str);
+        for note in pathconv::notes_from_env(values) {
+            eprintln!("{}", own(pipe, &note));
+        }
+    }
+    let sessions = if remote && !args.tree && !args.no_sync {
+        mutagen::list().await
+    } else {
+        Vec::new()
+    };
     let (plans, root) = {
         let args = args.clone();
-        let prepared = tokio::task::spawn_blocking(move || prepare(&args, &hosts, &cwd)).await;
+        let prepared =
+            tokio::task::spawn_blocking(move || prepare(&args, &hosts, &cwd, &sessions)).await;
         match prepared {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => return fail(&e),
@@ -530,7 +627,7 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
                     let label = names[i].as_deref().unwrap_or(LOCAL);
                     let address = |id: &str| render::address(names[i].as_deref(), id);
                     if let Some(message) = interrupt_message(label, slot, address) {
-                        eprintln!("{message}");
+                        eprintln!("{}", own(pipe, &message));
                     }
                     *slot = Slot::Done;
                 }
@@ -541,7 +638,15 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
     };
 
     let code = render::combined_exit_code(outcomes.iter().map(render::outcome_exit_code));
-    let written = if args.json {
+    let written = if args.pipe {
+        let (name, outcome) = (names[0].as_deref(), &outcomes[0]);
+        match outcome {
+            HostOutcome::Started { id } => {
+                emit(|out| writeln!(out, "{}", render::address(name, id)))
+            }
+            _ => emit_pipe(name, outcome),
+        }
+    } else if args.json {
         let array: Vec<serde_json::Value> = names
             .iter()
             .zip(&outcomes)
@@ -601,14 +706,26 @@ async fn interrupted(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Resolve the plan, snapshot and set the commit (blocking: runs git).
+/// Resolve the plan, then either find the Mutagen sessions (blocking:
+/// runs `ssh -G`) or snapshot and set the commit (blocking: runs git).
 fn prepare(
     args: &RunArgs,
     hosts: &[Host],
     cwd: &Path,
+    sessions: &[mutagen::Session],
 ) -> CmdResult<(Vec<HostPlan>, Option<PathBuf>)> {
     if !args.tree {
-        return Ok((plan(args, hosts, cwd, None)?, None));
+        let mut plans = plan(args, hosts, cwd, None)?;
+        let mut resolved: BTreeMap<(String, Option<u16>), Option<mutagen::HostPort>> =
+            BTreeMap::new();
+        let mut resolve = |dest: &str, port: Option<u16>| {
+            resolved
+                .entry((dest.to_string(), port))
+                .or_insert_with(|| mutagen::ssh_resolve(dest, port))
+                .clone()
+        };
+        apply_syncs(&mut plans, sessions, cwd, args.cwd.as_deref(), &mut resolve);
+        return Ok((plans, None));
     }
     let source = tree_source(args, cwd)?;
     // Every check (hosts, repo entries, cwd) before any object is written.
@@ -640,6 +757,65 @@ pub(crate) fn load_config_or_exit(code: i32) -> LoomConfig {
     }
 }
 
+/// A `--pipe` run's result: its stdout and stderr as they were written,
+/// then loomtty's own notes on stderr.
+fn emit_pipe(host: Option<&str>, outcome: &HostOutcome) -> CmdResult<()> {
+    if let HostOutcome::Finished(f) = outcome
+        && let Some(pipe) = &f.pipe
+    {
+        write_raw(RunStream::Stdout, &pipe.stdout)
+            .map_err(|e| format!("cannot write to stdout: {e}"))?;
+        write_raw(RunStream::Stderr, &pipe.stderr)
+            .map_err(|e| format!("cannot write to stderr: {e}"))?;
+    }
+    for note in render::pipe_notes(host, outcome) {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
+/// Write `bytes` to this process's stdout or stderr exactly as they are.
+/// On Windows the handle is written directly: Rust's own writer refuses
+/// bytes that are not UTF-8 when the handle is a console.
+fn write_raw(stream: RunStream, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        io::stdout().flush()?;
+        let handle = match stream {
+            RunStream::Stdout => io::stdout().as_raw_handle(),
+            RunStream::Stderr => io::stderr().as_raw_handle(),
+        };
+        if handle.is_null() {
+            // No such handle (a GUI-subsystem parent gave none).
+            return Ok(());
+        }
+        // SAFETY: the handle is this process's own standard handle; it is
+        // borrowed for the write and never closed (`ManuallyDrop`).
+        let mut file =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+        file.write_all(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        match stream {
+            RunStream::Stdout => {
+                let mut out = io::stdout().lock();
+                out.write_all(bytes)?;
+                out.flush()
+            }
+            RunStream::Stderr => {
+                let mut err = io::stderr().lock();
+                err.write_all(bytes)?;
+                err.flush()
+            }
+        }
+    }
+}
+
 fn fail(message: &str) -> i32 {
     eprintln!("error: {message}");
     EXIT_LOOMTTY
@@ -658,6 +834,7 @@ fn emit(f: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> CmdResult<()> {
 
 /// `loomtty runs`. Returns the exit code; errors are printed here.
 pub fn runs(sub: RunsCommand, config: &LoomConfig) -> i32 {
+    rpc::use_pool(config.run.pool);
     match runs_inner(sub, &config.remote.hosts) {
         Ok(code) => code,
         Err(message) => {
@@ -711,7 +888,7 @@ fn runs_inner(sub: RunsCommand, saved: &[RemoteHostConfig]) -> CmdResult<i32> {
             } else {
                 OutputMode::Tail(tail.unwrap_or(RUN_DEFAULT_TAIL_LINES))
             };
-            runs_log(&host, &id, mode)
+            runs_log(&host, &id, mode, tail.is_some())
         }
         RunsCommand::Stop { address } => {
             let (host, id) = resolve_address(&address, saved)?;
@@ -735,23 +912,207 @@ fn runs_inner(sub: RunsCommand, saved: &[RemoteHostConfig]) -> CmdResult<i32> {
                 other => Err(format!("unexpected reply from the server: {other:?}")),
             }
         }
+        RunsCommand::Wait {
+            address,
+            tail,
+            all,
+            json,
+        } => {
+            // Exit codes as for `run`: its own failures are 125.
+            let (host, id) = match resolve_address(&address, saved) {
+                Ok(found) => found,
+                Err(e) => return Ok(fail(&e)),
+            };
+            let mode = if all {
+                OutputMode::All
+            } else {
+                OutputMode::Tail(tail.unwrap_or(RUN_DEFAULT_TAIL_LINES))
+            };
+            let plain = !json && !all && tail.is_none();
+            runs_wait(&host, &id, mode, json, plain)
+        }
     }
 }
 
+/// `runs wait`: wait for `RunFinished` on one connection, read the output
+/// and print it, with the exit code, as `run` would have. Ctrl+C only
+/// disconnects. `plain`: none of `--json`, `--tail`, `--all` was given,
+/// which a `--pipe` run needs.
+fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool, plain: bool) -> CmdResult<i32> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the I/O runtime: {e}"))?;
+    let label = host.label();
+    let address = host.address(id);
+    let reading = Arc::new(AtomicBool::new(false));
+    let outcome = rt.block_on(async {
+        let wait = async {
+            let mut conv = match Conversation::connect(&host.target, &RUN_WAIT).await {
+                Ok(c) => c,
+                Err(message) => {
+                    return HostOutcome::Failed {
+                        id: Some(id.to_string()),
+                        message,
+                    };
+                }
+            };
+            let finished = reading.clone();
+            let driven = conv::wait_run(
+                &mut conv,
+                id,
+                mode,
+                Some(start_timeout(&host.target)),
+                move |_| finished.store(true, Ordering::Relaxed),
+            )
+            .await;
+            match driven.error {
+                None => {
+                    conv.close().await;
+                    driven.outcome
+                }
+                Some(_) => {
+                    let mut driven = driven;
+                    let e = driven.error.take().expect("checked");
+                    // Not reached, or refused as too old: there is nothing
+                    // to pick up again.
+                    let never_waited = matches!(
+                        e,
+                        ExchangeError::Handshake(_)
+                            | ExchangeError::TooOld(_)
+                            | ExchangeError::TimedOut(_)
+                    );
+                    let message = conv.fail(e).await;
+                    let outcome = driven.with_error(message);
+                    match &outcome {
+                        HostOutcome::Failed { .. } if never_waited => {}
+                        HostOutcome::Failed { message, .. } => print_recovery(
+                            false,
+                            label,
+                            &address,
+                            &format!("lost the connection ({message})"),
+                        ),
+                        _ => eprintln!(
+                            "[{label}] the run finished but its output could not be read. \
+                             To read it:\n  loomtty runs log {address}"
+                        ),
+                    }
+                    outcome
+                }
+            }
+        };
+        tokio::select! {
+            outcome = wait => Some(outcome),
+            () = async {
+                if !interrupt_signal().await {
+                    std::future::pending::<()>().await;
+                }
+            } => None,
+        }
+    });
+    let Some(outcome) = outcome else {
+        let slot = if reading.load(Ordering::Relaxed) {
+            Slot::Reading(id.to_string())
+        } else {
+            Slot::Started(id.to_string())
+        };
+        if let Some(message) = interrupt_message(label, &slot, |id: &str| host.address(id)) {
+            eprintln!("{message}");
+        }
+        eprintln!("loomtty: interrupted");
+        return Ok(EXIT_LOOMTTY);
+    };
+    let name = host.name.as_deref();
+    if let HostOutcome::Finished(f) = &outcome
+        && f.info.streams.is_some()
+    {
+        if !plain {
+            return Ok(fail(&format!(
+                "{address} ran with --pipe: --json, --tail and --all do not apply; \
+                 run `loomtty runs wait {address}` without them"
+            )));
+        }
+        emit_pipe(name, &outcome)?;
+        return Ok(render::outcome_exit_code(&outcome));
+    }
+    if json {
+        let array = [render::host_json(name, &outcome)];
+        emit(|out| {
+            serde_json::to_writer_pretty(&mut *out, &array)?;
+            out.write_all(b"\n")
+        })?;
+    } else {
+        emit(|out| render::write_block(out, name, &outcome))?;
+    }
+    Ok(render::outcome_exit_code(&outcome))
+}
+
 /// `runs log`: the tail in one request, or the whole log in chunks
-/// printed as they arrive, all on one connection.
-fn runs_log(host: &Host, id: &str, mode: OutputMode) -> CmdResult<i32> {
+/// printed as they arrive, all on one connection. A `--pipe` run's two
+/// streams are written whole to stdout and stderr (`tail_given` is an
+/// error for one).
+fn runs_log(host: &Host, id: &str, mode: OutputMode, tail_given: bool) -> CmdResult<i32> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the I/O runtime: {e}"))?;
     rt.block_on(async {
         let mut conv = Conversation::connect(&host.target, &RUN).await?;
-        if let Err(e) = rpc::within(Some(request_timeout(&host.target)), conv.handshake()).await {
-            return Err(conv.fail(e).await);
+        let limit = Some(request_timeout(&host.target));
+        // Which kind of run it is (a 0.4 server has only pane runs).
+        let query = ClientMessage::RunQuery {
+            id: Some(id.to_string()),
+            limit: 1,
+        };
+        let asked = rpc::within(limit, async {
+            conv.handshake().await?;
+            conv.send(&query).await?;
+            conv.recv().await
+        })
+        .await;
+        let streams = match asked {
+            Ok(ServerMessage::RunList { runs }) => runs.into_iter().next().and_then(|r| r.streams),
+            Ok(ServerMessage::Error { message }) => {
+                conv.close().await;
+                return Err(server_error(host, &message));
+            }
+            Ok(other) => {
+                conv.close().await;
+                return Err(format!("unexpected reply from the server: {other:?}"));
+            }
+            Err(e) => return Err(conv.fail(e).await),
+        };
+        if let Some(streams) = streams {
+            if tail_given {
+                conv.close().await;
+                return Err(format!(
+                    "{} ran with --pipe: --tail does not apply; its whole output is printed \
+                     without it",
+                    host.address(id)
+                ));
+            }
+            let read = conv::read_pipes(&mut conv, id, limit, |stream| match stream {
+                RunStream::Stdout => streams.stdout_bytes,
+                RunStream::Stderr => streams.stderr_bytes,
+            })
+            .await;
+            return match read {
+                Ok(Ok(PipeOutput { stdout, stderr })) => {
+                    conv.close().await;
+                    write_raw(RunStream::Stdout, &stdout)
+                        .map_err(|e| format!("cannot write to stdout: {e}"))?;
+                    write_raw(RunStream::Stderr, &stderr)
+                        .map_err(|e| format!("cannot write to stderr: {e}"))?;
+                    Ok(EXIT_OK)
+                }
+                Ok(Err(message)) => {
+                    conv.close().await;
+                    Err(server_error(host, &message))
+                }
+                Err(e) => Err(conv.fail(e).await),
+            };
         }
         let stdout = io::stdout();
-        let limit = Some(request_timeout(&host.target));
         let result = conv::read_log_with(&mut conv, id, mode, limit, |data| {
             let mut lock = stdout.lock();
             lock.write_all(data.as_bytes())
@@ -1049,11 +1410,87 @@ mod tests {
     }
 
     #[test]
+    fn a_mutagen_session_sets_the_remote_directory() {
+        let s = saved();
+        let sessions = mutagen::parse_sessions(
+            r#"[{"identifier":"sync_p","name":"proj",
+                 "alpha":{"protocol":"local","path":"/home/me/proj"},
+                 "beta":{"protocol":"ssh","host":"build.example","path":"D:/w/proj"}}]"#,
+        );
+        let mut no_resolve = |_: &str, _: Option<u16>| -> Option<mutagen::HostPort> {
+            panic!("matched by the host name")
+        };
+        let a = args(&["--on", "build,local", "--", "cargo", "test"]);
+        let here = Path::new("/home/me/proj/crates/x");
+        let mut plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), here, None).unwrap();
+        apply_syncs(&mut plans, &sessions, here, None, &mut no_resolve);
+        assert_eq!(plans[0].spec.cwd.as_deref(), Some("D:/w/proj/crates/x"));
+        let sync = plans[0].sync.as_ref().unwrap();
+        assert_eq!(sync.session.identifier, "sync_p");
+        assert_eq!(sync.derived_cwd.as_deref(), Some("D:/w/proj/crates/x"));
+        // This machine runs where it was typed.
+        assert_eq!(plans[1].spec.cwd.as_deref(), Some("/home/me/proj/crates/x"));
+        assert_eq!(plans[1].sync, None);
+
+        // --cwd stays as given; the session is still flushed.
+        let a = args(&["--on", "build", "--cwd", "D:/w/proj/sub", "--", "ls"]);
+        let mut plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), here, None).unwrap();
+        apply_syncs(
+            &mut plans,
+            &sessions,
+            here,
+            a.cwd.as_deref(),
+            &mut no_resolve,
+        );
+        assert_eq!(plans[0].spec.cwd.as_deref(), Some("D:/w/proj/sub"));
+        assert_eq!(plans[0].sync.as_ref().unwrap().derived_cwd, None);
+
+        // Outside every session: as before.
+        let a = args(&["--on", "build", "--", "ls"]);
+        let elsewhere = Path::new("/tmp");
+        let mut plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), elsewhere, None).unwrap();
+        apply_syncs(&mut plans, &sessions, elsewhere, None, &mut |_, _| None);
+        assert_eq!(plans[0].spec.cwd, None);
+        assert_eq!(plans[0].sync, None);
+    }
+
+    #[test]
+    fn pipe_is_sent_only_when_asked_for() {
+        let s = saved();
+        let a = args(&["--on", "mac", "--pipe", "--", "git", "rev-parse", "HEAD"]);
+        let plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), Path::new("/"), None).unwrap();
+        assert_eq!(plans[0].spec.pipe, Some(true));
+        let a = args(&["--on", "mac", "--", "ls"]);
+        let plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), Path::new("/"), None).unwrap();
+        // Not encoded at all, so a 0.4 server takes the spec.
+        assert_eq!(plans[0].spec.pipe, None);
+    }
+
+    #[test]
     fn recovery_lines_name_both_commands() {
         assert_eq!(
             recovery_lines("build:k3f9a2b8c1d0"),
             "  loomtty runs log build:k3f9a2b8c1d0\n  loomtty runs stop build:k3f9a2b8c1d0"
         );
+    }
+
+    #[test]
+    fn with_pipe_every_line_of_ours_starts_with_loomtty() {
+        let text = "[build] lost the connection (x); the run goes on. To read or stop it:\n\
+                    \x20 loomtty runs log build:k3\n  loomtty runs stop build:k3";
+        assert_eq!(own(false, text), text);
+        assert_eq!(
+            own(true, text),
+            "loomtty: [build] lost the connection (x); the run goes on. To read or stop it:\n\
+             loomtty:   loomtty runs log build:k3\n\
+             loomtty:   loomtty runs stop build:k3"
+        );
+        // Already prefixed lines (the Git Bash note) are left alone.
+        assert_eq!(
+            own(true, "loomtty: note: a\nb"),
+            "loomtty: note: a\nloomtty: b"
+        );
+        assert_eq!(own(true, "error: x"), "loomtty: error: x");
     }
 
     #[test]

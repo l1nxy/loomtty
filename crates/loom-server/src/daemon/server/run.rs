@@ -1,5 +1,5 @@
-//! `loomtty run`: `RunStart` / `RunQuery` / `RunLogRead` / `RunStop` from
-//! control clients, and the life of every run.
+//! `loomtty run`: `RunStart` / `RunQuery` / `RunLogRead` / `RunStop` /
+//! `RunWait` from control clients, and the life of every run.
 //!
 //! A run goes `Preparing` (`--tree` only) → `Running` → `Draining` →
 //! `Finishing` (`--tree` only) → `Finished`.
@@ -30,6 +30,9 @@
 //!   and only then, back under the server lock, [`Server::complete_run`]
 //!   writes the final record and answers `RunFinished`. Every way a run
 //!   ends goes through these two functions, which act once per run.
+//! - **`--pipe` runs** have no pane: the program runs with pipes
+//!   ([`run_pipe`]), which report its end to [`Server::pipe_finished`]
+//!   instead of the tick; the rest is the same.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +53,7 @@ use tokio::sync::Mutex;
 
 use super::super::session::Session;
 use super::run_log::{self, LogCounts, LogWriter};
+use super::run_pipe::{self, PipeProc};
 use super::run_tree::{self, LockError, PrepareError, Snapshot, TreeLock};
 use super::{Server, ServerResponse};
 
@@ -82,7 +86,7 @@ pub(crate) struct RunRegistry {
     /// The shared server, for the preparation, finishing and timeout tasks
     /// that report back under its lock. Set once the server is shared.
     pub(crate) handle: Weak<Mutex<Server>>,
-    active: HashMap<String, ActiveRun>,
+    pub(super) active: HashMap<String, ActiveRun>,
     /// Run panes taken out of their session by an external close, kept
     /// until their process tree is gone and their output is taken.
     detached: HashMap<u64, Pane>,
@@ -91,13 +95,16 @@ pub(crate) struct RunRegistry {
     last_cleanup: Option<Instant>,
 }
 
-struct ActiveRun {
-    info: RunInfo,
+pub(super) struct ActiveRun {
+    pub(super) info: RunInfo,
     started: Instant,
-    /// Connections waiting for `RunFinished` (`RunStart { wait: true }`).
+    /// Connections waiting for `RunFinished` (`RunStart { wait: true }`,
+    /// `RunWait`).
     waiters: Vec<u64>,
     /// The pane, once opened.
     pane: Option<PaneSlot>,
+    /// A `--pipe` run's process, once started and until it has ended.
+    pub(super) pipe: Option<PipeProc>,
     /// Whether a pane was ever opened (the command started).
     ran: bool,
     /// Present until finishing takes it.
@@ -111,7 +118,7 @@ struct ActiveRun {
     /// Raised to cancel the tree preparation (its git step is killed).
     cancel: Arc<AtomicBool>,
     kill_started: bool,
-    finishing: bool,
+    pub(super) finishing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,8 +174,8 @@ impl RunRegistry {
             .any(|run| run.pane.is_some() && !run.finishing)
     }
 
-    /// Drop the `RunStart { wait }` registrations of a client that went
-    /// away. Its runs go on; their results stay readable.
+    /// Drop the `RunStart { wait }` / `RunWait` registrations of a client
+    /// that went away. Its runs go on; their results stay readable.
     pub(crate) fn release_waits(&mut self, client_id: u64) {
         for run in self.active.values_mut() {
             run.waiters.retain(|&w| w != client_id);
@@ -198,6 +205,16 @@ impl RunRegistry {
             info.reason = Some(RunEnd::ServerRestarted);
             info.output_bytes = bytes;
             info.output_lines = lines;
+            if info.streams.is_some() {
+                let size = |stream| {
+                    std::fs::metadata(run_pipe::stream_path(&self.dir, &id, stream))
+                        .map_or(0, |m| m.len())
+                };
+                info.streams = Some(RunStreams {
+                    stdout_bytes: size(RunStream::Stdout),
+                    stderr_bytes: size(RunStream::Stderr),
+                });
+            }
             if info.message.is_empty() {
                 info.message = RESTARTED_MESSAGE.to_string();
             }
@@ -229,6 +246,8 @@ impl RunRegistry {
                 .strip_suffix(".json.tmp")
                 .or_else(|| stem.strip_suffix(".json"))
                 .or_else(|| stem.strip_suffix(".txt"))
+                .or_else(|| stem.strip_suffix(".out"))
+                .or_else(|| stem.strip_suffix(".err"))
             else {
                 continue;
             };
@@ -262,6 +281,9 @@ impl RunRegistry {
         let mut info = run.info.clone();
         info.output_bytes = run.counts.bytes();
         info.output_lines = run.counts.lines();
+        if let Some(pipe) = &run.pipe {
+            info.streams = Some(pipe.streams());
+        }
         info
     }
 
@@ -369,6 +391,7 @@ fn refused_info(spec: &RunSpec, session: &str, message: String) -> RunInfo {
         output_lines: 0,
         truncated: false,
         message: cut(message, ECHO_MAX),
+        streams: spec.is_pipe().then(RunStreams::default),
     }
 }
 
@@ -387,6 +410,7 @@ impl Server {
         client_id: u64,
         responses: &mut Vec<ServerResponse>,
     ) {
+        let first = responses.len();
         let result = match msg {
             ClientMessage::RunStart { spec, wait } => {
                 self.run_start(spec, wait, client_id, responses);
@@ -401,8 +425,31 @@ impl Server {
             ClientMessage::RunStop { id } => self
                 .run_stop(&id)
                 .map(|reply| responses.push(ServerResponse::SendToClient(client_id, reply))),
+            ClientMessage::RunWait { id } => self.run_wait(&id, client_id).map(|reply| {
+                if let Some(reply) = reply {
+                    responses.push(ServerResponse::SendToClient(client_id, reply));
+                }
+            }),
+            ClientMessage::RunPipeRead {
+                id,
+                stream,
+                offset,
+                max_bytes,
+            } => self
+                .run_pipe_read(&id, stream, offset, max_bytes)
+                .map(|reply| responses.push(ServerResponse::SendToClient(client_id, reply))),
             _ => Ok(()),
         };
+        // `RunInfo` as this client decodes it.
+        let peer_version = self.clients.get(&client_id).map_or(0, |c| c.peer_version);
+        for response in &mut responses[first..] {
+            if let ServerResponse::SendToClient(to, msg) = response
+                && *to == client_id
+            {
+                let reply = std::mem::replace(msg, ServerMessage::ServerShutdown);
+                *msg = run_pipe::reply_for(peer_version, reply);
+            }
+        }
         if let Err(message) = result {
             responses.push(ServerResponse::SendToClient(
                 client_id,
@@ -411,6 +458,13 @@ impl Server {
                 },
             ));
         }
+    }
+
+    /// Send a run reply as the client decodes it (see
+    /// [`run_pipe::reply_for`]).
+    fn send_run_reply(&self, client_id: u64, reply: &ServerMessage) {
+        let peer_version = self.clients.get(&client_id).map_or(0, |c| c.peer_version);
+        self.send_to_client(client_id, &run_pipe::reply_for(peer_version, reply.clone()));
     }
 
     fn wake_tick(&self) {
@@ -467,25 +521,40 @@ impl Server {
             }
         };
 
-        // A direct run's pane opens before registration: a spawn failure
-        // is then a plain refusal (no RunStarted).
-        let (pane, cwd, state, tree) = match plan {
-            Plan::Direct(command) => match self.open_run_pane(&session, &command, responses) {
-                Ok(pane_id) => (
-                    Some(PaneSlot {
-                        session: session.clone(),
-                        pane_id,
-                    }),
-                    command.cwd.display().to_string(),
-                    RunState::Running,
-                    None,
-                ),
-                Err(e) => {
-                    let _ = log.close();
-                    let _ = std::fs::remove_file(&log_path);
-                    return refuse(responses, e);
+        // A direct run's pane (or pipe process) starts before
+        // registration: a spawn failure is then a plain refusal (no
+        // RunStarted). The pipe watcher reports under the server lock, so
+        // not before the run is registered.
+        let (pane, pipe, cwd, state, tree) = match plan {
+            Plan::Direct(command) => {
+                let started = if spec.is_pipe() {
+                    self.start_pipe(&id, &command)
+                        .map(|pipe| (None, Some(pipe)))
+                } else {
+                    self.open_run_pane(&session, &command, responses)
+                        .map(|pane_id| {
+                            let slot = PaneSlot {
+                                session: session.clone(),
+                                pane_id,
+                            };
+                            (Some(slot), None)
+                        })
+                };
+                match started {
+                    Ok((pane, pipe)) => (
+                        pane,
+                        pipe,
+                        command.cwd.display().to_string(),
+                        RunState::Running,
+                        None,
+                    ),
+                    Err(e) => {
+                        let _ = log.close();
+                        let _ = std::fs::remove_file(&log_path);
+                        return refuse(responses, e);
+                    }
                 }
-            },
+            }
             Plan::Tree { key } => {
                 let spec_tree = spec.tree.clone().unwrap_or_else(|| RunTree {
                     repo: String::new(),
@@ -497,6 +566,7 @@ impl Server {
                     spec.cwd.as_deref().unwrap_or(""),
                 );
                 (
+                    None,
                     None,
                     cwd.display().to_string(),
                     RunState::Preparing,
@@ -520,20 +590,26 @@ impl Server {
             exit_code: None,
             command: command_preview(&spec.argv),
             cwd: cut(cwd, ECHO_MAX),
-            session: session.clone(),
+            // A pipe run has no pane, so no session.
+            session: if spec.is_pipe() {
+                String::new()
+            } else {
+                session.clone()
+            },
             started_ms: now_ms(),
             duration_ms: None,
             output_bytes: 0,
             output_lines: 0,
             truncated: false,
             message: String::new(),
+            streams: spec.is_pipe().then(RunStreams::default),
         };
         if let Err(e) = run_log::write_record(&self.runs.dir, &info, &[]) {
             log::warn!("run {id}: cannot write record: {e}");
         }
         log::info!("run {id}: started in session {session:?}: {}", info.command);
         let counts = log.counts();
-        let ran = pane.is_some();
+        let ran = pane.is_some() || pipe.is_some();
         self.runs.active.insert(
             id.clone(),
             ActiveRun {
@@ -541,6 +617,7 @@ impl Server {
                 started: Instant::now(),
                 waiters: if wait { vec![client_id] } else { Vec::new() },
                 pane,
+                pipe,
                 ran,
                 log: Some(log),
                 counts,
@@ -793,6 +870,7 @@ impl Server {
             }
         };
         let session = run.info.session.clone();
+        let piped = run.info.streams.is_some();
         let Some(tree) = run.tree.as_mut() else {
             return;
         };
@@ -806,6 +884,19 @@ impl Server {
                 return;
             }
         };
+        if piped {
+            match self.start_pipe(id, &command) {
+                Ok(pipe) => {
+                    if let Some(run) = self.runs.active.get_mut(id) {
+                        run.pipe = Some(pipe);
+                        run.ran = true;
+                        run.info.state = RunState::Running;
+                    }
+                }
+                Err(message) => self.fail_run(id, RunEnd::StartFailed, message),
+            }
+            return;
+        }
         let mut responses = Vec::new();
         match self.open_run_pane(&session, &command, &mut responses) {
             Ok(pane_id) => {
@@ -900,6 +991,12 @@ impl Server {
         if active.is_none() && !path.exists() {
             return Err(format!("no run {id}"));
         }
+        if self.is_pipe_run(id) {
+            return Err(format!(
+                "run {id} ran with --pipe: its stdout and stderr are kept apart; \
+                 read them with loomtty 0.5.0 or newer (loomtty runs log)"
+            ));
+        }
         let clamp = |max: u32| match max {
             0 => RUN_LOG_CHUNK_MAX,
             n => n.min(RUN_LOG_CHUNK_MAX),
@@ -975,6 +1072,23 @@ impl Server {
             id: id.to_string(),
             stopped,
         })
+    }
+
+    /// `RunWait`: a run still going gets `client_id` as one more waiter
+    /// (answered by [`complete_run`](Self::complete_run)); a finished
+    /// run's `RunFinished` comes from its record right away.
+    fn run_wait(&mut self, id: &str, client_id: u64) -> Result<Option<ServerMessage>, String> {
+        validate_run_id(id)?;
+        if let Some(run) = self.runs.active.get_mut(id) {
+            if !run.waiters.contains(&client_id) {
+                run.waiters.push(client_id);
+            }
+            return Ok(None);
+        }
+        match run_log::read_record(&run_log::record_path(&self.runs.dir, id)) {
+            Some((info, changed)) => Ok(Some(finished_reply(info, changed))),
+            None => Err(format!("no run {id}")),
+        }
     }
 
     // ── Run panes ───────────────────────────────────────────────────
@@ -1088,12 +1202,23 @@ impl Server {
         if run.finishing || run.info.reason.is_some() {
             return false;
         }
+        // A pipe run whose program exited on its own ends as `Exited` once
+        // its output is in.
+        if run.pipe.as_ref().is_some_and(PipeProc::exited) {
+            return false;
+        }
         run.info.reason = Some(reason);
         if let Some(message) = message {
             run.info.message = cut(message, ECHO_MAX);
         }
         if let Some(timer) = run.timer.take() {
             timer.abort();
+        }
+        if let Some(pipe) = &run.pipe {
+            // The watcher kills the tree and reports back.
+            pipe.kill();
+            run.kill_started = true;
+            return true;
         }
         match run.pane.clone() {
             Some(slot) => {
@@ -1167,7 +1292,7 @@ impl Server {
     /// once. On a thread: the after-`git status` of a tree run, draining
     /// and joining the log writer, releasing the tree lock; then
     /// [`complete_run`](Self::complete_run) under the server lock.
-    fn begin_finishing(&mut self, id: &str) {
+    pub(super) fn begin_finishing(&mut self, id: &str) {
         let Some(run) = self.runs.active.get_mut(id) else {
             return;
         };
@@ -1249,7 +1374,7 @@ impl Server {
         );
         let reply = finished_reply(run.info, changed);
         for waiter in run.waiters {
-            self.send_to_client(waiter, &reply);
+            self.send_run_reply(waiter, &reply);
         }
         // The idle check may be waiting for the last run to end.
         self.wake_tick();
@@ -1286,6 +1411,11 @@ impl Server {
                 let rest = pane.finish_run_output();
                 feed_log(&mut run, pane, rest);
             }
+            if let Some(pipe) = run.pipe.take() {
+                let (streams, capped) = pipe.shut_down();
+                run.info.streams = Some(streams);
+                run.info.truncated |= capped;
+            }
             if run.info.reason.is_none() {
                 run.info.reason = Some(RunEnd::ServerRestarted);
                 run.info.message = SHUTDOWN_MESSAGE.to_string();
@@ -1302,7 +1432,7 @@ impl Server {
             }
             let reply = finished_reply(run.info.clone(), Vec::new());
             for waiter in &run.waiters {
-                self.send_to_client(*waiter, &reply);
+                self.send_run_reply(*waiter, &reply);
             }
         }
     }

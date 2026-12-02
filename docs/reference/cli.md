@@ -253,7 +253,8 @@ recent message comes last, and the messages of a thread are in arrival order.
 **Requirements.** Both ends run loomtty 0.3.0 or newer (an older server is
 reported as such). Cross-machine requests go through
 `ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh must log in without a
-prompt (keys or an agent).
+prompt (keys or an agent). They reuse the local server's pooled connections
+like `run` (see below).
 
 ## Running commands
 
@@ -267,7 +268,7 @@ Run a command in a real pane on this machine or on saved
 loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
             [--allow-large] [--cwd DIR] [--env K=V]... [--session NAME]
             [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
-            -- PROGRAM [ARG...]
+            [--pipe] -- PROGRAM [ARG...]
 ```
 
 Everything after `--` is the program and its arguments, passed as they are:
@@ -283,7 +284,8 @@ literally. For a pipeline or `&&`, run a shell explicitly
 | `--name <tree>` | current branch | With `--tree`: the tree name. The default is the branch name with `/` replaced by `-` (`detached` on a detached HEAD). It must match `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, contain no `..`, not end in `.` or `.lock`, and not be a Windows device name; a branch that gives an invalid name needs `--name`. |
 | `--repo <name>` | repository directory name | With `--tree`: which `[remote.hosts.repos.<name>]` entry to use. |
 | `--allow-large` | off | With `--tree`: also send untracked files over 50 MiB. |
-| `--cwd <dir>` | see description | Working directory. Without `--tree`: an existing directory on the host (default: the current directory for `local`, the server's choice elsewhere); a missing directory fails the start. With `--tree`: a relative path inside the build directory, no `..` (default: the current directory's path relative to the repository root). |
+| `--cwd <dir>` | see description | Working directory. Without `--tree`: an existing directory on the host (default: the current directory for `local`; elsewhere the directory a Mutagen session syncs the current one to, else the server's choice); a missing directory fails the start. With `--tree`: a relative path inside the build directory, no `..` (default: the current directory's path relative to the repository root). |
+| `--no-sync` | off | Do not look for a Mutagen session (see below): no flush before the run, no working directory derived from the current one. |
 | `--env K=V` | — | An environment variable for the command; repeatable. With `--tree` the host's `repos.<name>.env` comes first, then these. |
 | `--session <name>` | `[run] session` (`jobs`) | The session the pane opens in. A session other than the default must already exist. |
 | `--timeout <secs>` | none | Stop the command (its whole process tree) after this many seconds: 1 to 604800 (one week). |
@@ -291,6 +293,7 @@ literally. For a pipeline or `&&`, run a shell explicitly
 | `--tail <lines>` | `200` | Lines of output to print per host. `0` prints none. |
 | `--all` | off | Print the whole output. |
 | `--json` | off | Print one JSON array instead of text (see below). |
+| `--pipe` | off | Run without a terminal and write the command's stdout and stderr back unchanged (see below). One host only; not with `--json`, `--tail`, `--all` or `--session`. |
 
 **While it runs.** As soon as a host has started the run, a line
 `[HOST] started ID` goes to stderr. Ctrl+C only disconnects: the command
@@ -303,6 +306,35 @@ keeps running, and loomtty prints how to pick it up again:
 ```
 
 The same lines are printed when the connection drops after the start.
+
+**Mutagen.** For a host other than `local`, without `--tree` and
+`--no-sync`, loomtty reads Mutagen's sessions (`mutagen sync list`, with
+`MUTAGEN_DISABLE_AUTOSTART=1`) and uses those with one local and one ssh end
+on that host. The ssh end is that host when its name equals the entry's
+`name`, its `host` without `user@`, or when `ssh -G` gives both the same
+`hostname` and `port`.
+
+- Without `--cwd`, a current directory inside a session's local root runs in
+  the matching directory below its remote root (the longest root wins; a
+  remote root relative to the home directory is not mapped).
+- When the working directory (derived or `--cwd`) is inside a session's
+  remote root, loomtty runs `mutagen sync flush` on that session first and
+  prints `[HOST] mutagen NAME synced; running in DIR` (or just `synced` with
+  `--cwd`) on stderr. A paused session or a failed flush (or one over 120 s)
+  stops that host's run with `125`; a session with conflicts after the flush
+  (counted again with `mutagen sync list`) gets a warning. With `--pipe` the
+  `synced` line is not printed and a warning starts with `loomtty: `.
+- No `mutagen` program, no running daemon or no matching session: nothing
+  changes.
+
+**Git Bash.** On Windows, under Git Bash (`MSYSTEM` set), an argument for a
+run on another host that looks rewritten gets a note on stderr: one under
+the Git install directory (from `EXEPATH`), such as
+`C:/Program Files/Git/Users/me/repo` (Git Bash rewrote `/Users/me/repo`),
+one under `TEMP` (rewritten from `/tmp`), and a bare drive such as `C:/`
+(rewritten from `/c`, as in `cmd /c`). `C:/x` from `/c/x` cannot be told
+from a Windows path and gets no note. The argument is passed on unchanged.
+`MSYS_NO_PATHCONV=1` turns the rewriting (and the note) off.
 
 **Output.** After every host has finished, one block per host, in `--on`
 order:
@@ -355,6 +387,24 @@ itself exits with `125` still shows `"reason": "exited"` in `--json`.
 | `changed_files` | `--tree`: files the command changed in the build directory (at most 200). |
 | `output` | The printed part of the output (the `--tail` lines or all), or `null`. |
 
+**`--pipe`.** The command runs without a pane: stdin is the null device, and
+stdout and stderr are each kept byte for byte on the host (`runs/<id>.out`,
+`runs/<id>.err`, up to 64 MiB each; output past that is dropped and the run
+marked truncated). When it has ended loomtty writes its stdout to its own
+stdout and its stderr to its own stderr, unchanged, and prints no block and no
+`started` line. Its own messages go to stderr, every line starting with
+`loomtty: `: a result other than a normal exit
+(`loomtty: [HOST] ID timed out: ...`), a server message, dropped output, an
+output read that failed, errors, notes and the recovery commands. The exit
+status is as above. `--pipe` takes one host: more in `--on` is a usage error
+(`2`), as are `--json`, `--tail`, `--all` and `--session`. With `--no-wait` the run address is printed as usual. On Windows
+the command is started without a console window, with the same registry
+`PATH` a pane run gets. A process the
+command leaves running may keep its output open: 3 seconds after the command
+exits the run ends with what has arrived, and the message says so; that
+process is not stopped. `--pipe` needs loomtty 0.5.0 on the host (an older
+server is reported as such, `125`).
+
 **`--tree`.** loomtty uses the system `git` (never a shell) to:
 
 1. find the repository root; refuse a repository without a commit, and
@@ -393,23 +443,41 @@ connection goes through `ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh
 must log in without a prompt. `--tree` also needs `git` on both machines and
 the host's repository reachable as `git push <host>:<repo>` over ssh.
 
+**Connection pool.** `run`, `runs` and `peer` reach a remote host through
+the `loomtty-server` on this machine when it runs and is 0.5.0 or newer: it
+keeps the ssh connection to each host open for 10 minutes after use (up to 8
+per host, one command at a time on each, checked with a ping before reuse)
+and passes the command's requests through unchanged, so the remote server may
+be older. Without a usable local server (not running, older, no answer
+within 2 s, or no connection within 25 s), or with `[run] pool = false`, the
+command opens its own ssh connection as before. The pooled ssh runs with the
+local server's `ssh` and environment; when it fails, the command's own ssh
+is tried after it, so an unreachable host takes two ssh timeouts to report
+(the server log has a `relay:` line). An idle connection that does not
+answer its ping (3 s) is closed with the host's other idle ones. A command
+interrupted before it is done does not give its connection back; the local
+server closes it.
+See [Running commands](/guide/run#connection-pool).
+
 ### `loomtty runs`
 
 ```bash
 loomtty runs ls [HOST] [-n 20] [--json]
 loomtty runs log [HOST:]ID [--tail LINES | --all]
 loomtty runs stop [HOST:]ID
+loomtty runs wait [HOST:]ID [--tail LINES | --all] [--json]
 ```
 
 | Subcommand | Description |
 | ---------- | ----------- |
-| `ls` | The newest runs on this machine or on `HOST`: `ID`, `RESULT`, `STARTED`, `TIME`, `LINES` and `COMMAND`. `--json` prints `{"host", "runs"}`, each run with `id`, `state`, `reason`, `exit_code`, `command`, `cwd`, `session`, `started_ms`, `duration_ms`, `output_bytes`, `output_lines`, `truncated` and `message`. |
-| `log` | Print a run's output: the last 200 lines by default, `--tail N` lines, or `--all`. Works while the run is still going (what it has written so far). |
+| `ls` | The newest runs on this machine or on `HOST`: `ID`, `RESULT`, `STARTED`, `TIME`, `LINES` (`pipe` for a `--pipe` run) and `COMMAND`. `--json` prints `{"host", "runs"}`, each run with `id`, `state`, `reason`, `exit_code`, `command`, `cwd`, `session`, `started_ms`, `duration_ms`, `output_bytes`, `output_lines`, `truncated`, `message` and `pipe` (`{"stdout_bytes", "stderr_bytes"}` for a `--pipe` run, else `null`). |
+| `log` | Print a run's output: the last 200 lines by default, `--tail N` lines, or `--all`. Works while the run is still going (what it has written so far). For a `--pipe` run: all of its stdout to stdout and its stderr to stderr, unchanged (`--tail` is refused). |
 | `stop` | Stop a run and its whole process tree. Prints `stopped HOST:ID`; exits `3` (printing `... had already ended`) when the run was no longer running. |
+| `wait` | Wait until a run ends (at once if it has ended) and print its result exactly as `loomtty run` would have: the block (or with `--json` an array with one object), the last 200 lines by default, and the same exit status (the command's code, `124`, `125`, `126`). Ctrl+C only stops the waiting and prints the `runs log` / `runs stop` lines. A `--pipe` run's output is written as `run --pipe` writes it; `--json`, `--tail` and `--all` are refused for one (`125`). Needs loomtty 0.5.0 on that host; an older server is reported as such (`125`). |
 
 `HOST` is a `[[remote.hosts]]` name or `local`; a bare `ID` is a run on this
 machine. `runs` exits with `0` on success, `1` on error, `2` on invalid usage
-(and `3` from `stop` as above).
+(and `3` from `stop` as above); `runs wait` uses the exit codes of `run`.
 
 ## The server daemon
 

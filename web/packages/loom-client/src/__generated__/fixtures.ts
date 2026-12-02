@@ -16,7 +16,7 @@ export interface Fixture<T> { name: string; hex: string; value: T; }
 export const WIRE_PROTOCOL_VERSION = 1;
 export const SERVER_HELLO_LEN = 8;
 /** Packed semver (major<<24 | minor<<16 | patch) of loom-protocol at codegen time. */
-export const LOOM_PKG_VERSION = 0x00040000;
+export const LOOM_PKG_VERSION = 0x00050000;
 
 export interface HelloFixture {
   name: string;
@@ -31,9 +31,9 @@ export interface HelloFixture {
 }
 
 export const HELLO_FIXTURES: HelloFixture[] = [
-  { name: "main", hex: "4c4f4f4d000004000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
-  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000400014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
-  { name: "fresh-fox-12", hex: "4c4f4f4d00000400010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
+  { name: "main", hex: "4c4f4f4d000005000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
+  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000500014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
+  { name: "fresh-fox-12", hex: "4c4f4f4d00000500010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
 ];
 
 export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
@@ -51,18 +51,23 @@ export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
   { name: "PeerRecv (wait + timeout)", hex: "81a8506565725265637693a46d61696ec3ce000927c0", value: { tag: "PeerRecv", name: "main", wait: true, timeoutMs: 600000n } },
   { name: "PeerList (unit)", hex: "a8506565724c697374", value: { tag: "PeerList" } },
   { name: "PeerLog (all mailboxes)", hex: "81a7506565724c6f6792c014", value: { tag: "PeerLog", name: null, limit: 20 } },
-  { name: "RunStart (argv, env tuples, tree)", hex: "81a852756e5374617274929693a5636172676fa474657374a9612062202620e29c93b06372617465732f6c6f6f6d2d7465726d9192b0434152474f5f5441524745545f444952a92f622f746172676574a0ce0036ee8093ac2f7372632f70726f6a656374b82f6275696c64732f70726f6a6563742f666561742d72756ed92830313233343536373839616263646566303132333435363738396162636465663031323334353637c3", value: { tag: "RunStart", spec: {
+  { name: "RunStart (argv, env tuples, tree)", hex: "81a852756e5374617274929793a5636172676fa474657374a9612062202620e29c93b06372617465732f6c6f6f6d2d7465726d9192b0434152474f5f5441524745545f444952a92f622f746172676574a0ce0036ee8093ac2f7372632f70726f6a656374b82f6275696c64732f70726f6a6563742f666561742d72756ed92830313233343536373839616263646566303132333435363738396162636465663031323334353637c2c3", value: { tag: "RunStart", spec: {
               argv: ["cargo", "test", "a b & ✓"],
               cwd: "crates/loom-term",
               env: [["CARGO_TARGET_DIR", "/b/target"]],
               session: "",
               timeoutMs: 3600000n,
               tree: { repo: "/src/project", dir: "/builds/project/feat-run", commit: "0123456789abcdef0123456789abcdef01234567" },
+              pipe: false,
             }, wait: true } },
   { name: "RunQuery (recent)", hex: "81a852756e517565727992c014", value: { tag: "RunQuery", id: null, limit: 20 } },
   { name: "RunLogRead (tail)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a45461696c92ccc8ce00080000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Tail", lines: 200, maxBytes: 524288 } } },
   { name: "RunLogRead (bytes)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a5427974657392cd1000ce00010000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Bytes", offset: 4096n, maxBytes: 65536 } } },
   { name: "RunStop", hex: "81a752756e53746f7091ac6b3366396132623863316430", value: { tag: "RunStop", id: "k3f9a2b8c1d0" } },
+  { name: "RunWait", hex: "81a752756e5761697491ac6b3366396132623863316430", value: { tag: "RunWait", id: "k3f9a2b8c1d0" } },
+  { name: "RelayOpen", hex: "81a952656c61794f70656e93b06d65406275696c642e6578616d706c65cd1ed216", value: { tag: "RelayOpen", host: "me@build.example", port: 7890, sshPort: 22 } },
+  { name: "RelayClose", hex: "aa52656c6179436c6f7365", value: { tag: "RelayClose" } },
+  { name: "RunPipeRead", hex: "81ab52756e506970655265616494ac6b3366396132623863316430a6537464657272cd1000ce00080000", value: { tag: "RunPipeRead", id: "k3f9a2b8c1d0", stream: { tag: "Stderr" }, offset: 4096n, maxBytes: 524288 } },
 ];
 
 export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
@@ -113,7 +118,7 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
               { id: "k3f9a2-p0q1r2", thread: "k3f9a2", from: "reviewer", to: "main", subject: "re: please review", sentMs: 1764492099000n, deliveredMs: null, state: { tag: "Queued" }, path: "/state/loom/mail/main/new/1764492099000-k3f9a2-p0q1r2.md" },
             ] } },
   { name: "RunStarted", hex: "81aa52756e5374617274656491ac6b3366396132623863316430", value: { tag: "RunStarted", id: "k3f9a2b8c1d0" } },
-  { name: "RunFinished (exited, changed files)", hex: "81ab52756e46696e6973686564929dac6b3366396132623863316430a846696e6973686564a645786974656400b7636172676f2074657374202d70206c6f6f6d2d7465726db82f6275696c64732f70726f6a6563742f666561742d72756ea46a6f6273cf0000019ad3eb6b39cda474cdc822cd04d2c2a091ad204d20436172676f2e6c6f636b", value: { tag: "RunFinished", info: {
+  { name: "RunFinished (exited, changed files)", hex: "81ab52756e46696e6973686564929eac6b3366396132623863316430a846696e6973686564a645786974656400b7636172676f2074657374202d70206c6f6f6d2d7465726db82f6275696c64732f70726f6a6563742f666561742d72756ea46a6f6273cf0000019ad3eb6b39cda474cdc822cd04d2c2a092290091ad204d20436172676f2e6c6f636b", value: { tag: "RunFinished", info: {
               id: "k3f9a2b8c1d0",
               state: { tag: "Finished" },
               reason: { tag: "Exited" },
@@ -127,8 +132,9 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
               outputLines: 1234n,
               truncated: false,
               message: "",
+              streams: { stdoutBytes: 41n, stderrBytes: 0n },
             }, changedFiles: [" M Cargo.lock"] } },
-  { name: "RunList (running, no reason)", hex: "81a752756e4c69737491919dac703071317232733374347535a752756e6e696e67c0c0a46d616b65a42f737263a46a6f6273cf0000019ad3ecbdb8c00000c2a0", value: { tag: "RunList", runs: [{
+  { name: "RunList (running, no reason)", hex: "81a752756e4c69737491919eac703071317232733374347535a752756e6e696e67c0c0a46d616b65a42f737263a46a6f6273cf0000019ad3ecbdb8c00000c2a0920000", value: { tag: "RunList", runs: [{
               id: "p0q1r2s3t4u5",
               state: { tag: "Running" },
               reason: null,
@@ -142,7 +148,10 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
               outputLines: 0n,
               truncated: false,
               message: "",
+              streams: { stdoutBytes: 0n, stderrBytes: 0n },
             }] } },
   { name: "RunLogChunk", hex: "81ab52756e4c6f674368756e6b96ac6b3366396132623863316430cd0400cd040cac74657374206f6b20e29c930ac3c2", value: { tag: "RunLogChunk", id: "k3f9a2b8c1d0", offset: 1024n, nextOffset: 1036n, data: "test ok ✓\n", eof: true, running: false } },
   { name: "RunStopReply", hex: "81ac52756e53746f705265706c7992ac6b3366396132623863316430c2", value: { tag: "RunStopReply", id: "k3f9a2b8c1d0", stopped: false } },
+  { name: "RelayReady", hex: "81aa52656c6179526561647991ce00050000", value: { tag: "RelayReady", version: 327680 } },
+  { name: "RunPipeChunk (raw bytes)", hex: "81ac52756e506970654368756e6b95ac6b3366396132623863316430a65374646f757400c40361ff0ac3", value: { tag: "RunPipeChunk", id: "k3f9a2b8c1d0", stream: { tag: "Stdout" }, offset: 0n, data: new Uint8Array([0x61, 0xff, 0x0a]), eof: true } },
 ];

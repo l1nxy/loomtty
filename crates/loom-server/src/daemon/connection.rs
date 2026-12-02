@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use super::client::{CLIENT_CHANNEL_FRAMES, ClientState, FlowCounters, StallTracker};
 use super::damage::DamageAccumulator;
+use super::relay;
 use super::server::{Server, ServerResponse};
 
 const CONTROL_SESSION: &str = "__control__";
@@ -19,6 +20,8 @@ const CONTROL_SESSION: &str = "__control__";
 /// (notably the browser) still get bare-`loomtty` behavior. The real
 /// name is reported back via `SessionSwitched` once resolved.
 const AUTO_SESSION: &str = "__auto__";
+/// How long the frames a relay left queued get to reach the client.
+const RELAY_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Perform graceful shutdown: save all sessions, notify all clients, remove socket.
 /// Idempotent — safe to call multiple times (second call is a no-op).
@@ -229,6 +232,44 @@ pub(crate) async fn handle_client<R, W>(
     state: Arc<Mutex<Server>>,
     client_shutdown: Arc<tokio::sync::Notify>,
     input_notify: Arc<tokio::sync::Notify>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_client(reader, writer, state, client_shutdown, input_notify, None).await;
+}
+
+/// [`handle_client`] for the local socket / pipe, whose control clients
+/// may borrow a connection from `pool` (`RelayOpen`).
+pub(crate) async fn handle_local_client<R, W>(
+    reader: R,
+    writer: W,
+    state: Arc<Mutex<Server>>,
+    client_shutdown: Arc<tokio::sync::Notify>,
+    input_notify: Arc<tokio::sync::Notify>,
+    pool: relay::Pool,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_client(
+        reader,
+        writer,
+        state,
+        client_shutdown,
+        input_notify,
+        Some(pool),
+    )
+    .await;
+}
+
+async fn serve_client<R, W>(
+    reader: R,
+    writer: W,
+    state: Arc<Mutex<Server>>,
+    client_shutdown: Arc<tokio::sync::Notify>,
+    input_notify: Arc<tokio::sync::Notify>,
+    pool: Option<relay::Pool>,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -449,7 +490,7 @@ pub(crate) async fn handle_client<R, W>(
     // the low-water mark the tick loop is woken to send the coalesced state.
     let writer_flow = flow.clone();
     let writer_notify = input_notify.clone();
-    let write_handle = tokio::spawn(async move {
+    let mut write_handle = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let mut batch = frame.len();
             if writer.write_all(&frame).await.is_err() {
@@ -472,10 +513,36 @@ pub(crate) async fn handle_client<R, W>(
         }
     });
 
-    // Reader loop with guaranteed cleanup on panic or error
-    let reader_result = std::panic::AssertUnwindSafe(async {
+    // Reader loop with guaranteed cleanup on panic or error. It returns
+    // true after a relay, whose last frames may still be queued.
+    let relayed = std::panic::AssertUnwindSafe(async {
         loop {
             match codec::read_frame(&mut reader).await {
+                Ok(codec::Frame::ClientMsg(ClientMessage::RelayOpen {
+                    host,
+                    port,
+                    ssh_port,
+                })) if is_control && pool.is_some() => {
+                    let sink = {
+                        let s = state.lock().await;
+                        let Some(client) = s.clients.get(&client_id) else {
+                            return false;
+                        };
+                        relay::ClientSink {
+                            tx: client.tx.clone(),
+                            flow: client.flow.clone(),
+                        }
+                    };
+                    let target = relay::RelayTarget {
+                        host,
+                        port,
+                        ssh_port,
+                    };
+                    let pool = pool.as_ref().expect("checked");
+                    relay::serve(pool, target, &mut reader, sink).await;
+                    // The connection was only for the relay.
+                    return true;
+                }
                 Ok(codec::Frame::ClientMsg(ClientMessage::FlowAck { received })) => {
                     let mut s = state.lock().await;
                     if let Some(client) = s.clients.get_mut(&client_id) {
@@ -513,7 +580,7 @@ pub(crate) async fn handle_client<R, W>(
                                 s.remove_client(cid);
                                 log::info!("client {cid} detached");
                                 if cid == client_id {
-                                    return;
+                                    return false;
                                 }
                             }
                             ServerResponse::StartPeerWaitTimer {
@@ -527,7 +594,7 @@ pub(crate) async fn handle_client<R, W>(
                                 drop(s);
                                 graceful_shutdown(&state).await;
                                 client_shutdown.notify_one();
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -542,7 +609,7 @@ pub(crate) async fn handle_client<R, W>(
                     if e.kind() != std::io::ErrorKind::UnexpectedEof {
                         log::warn!("client {client_id} read error: {e}");
                     }
-                    break;
+                    break false;
                 }
             }
         }
@@ -550,7 +617,11 @@ pub(crate) async fn handle_client<R, W>(
     .await;
 
     // Cleanup always runs
-    let () = reader_result;
     cleanup_client(&state, client_id).await;
+    if relayed {
+        // Every sender is gone now: the writer ends once the relayed frames
+        // still queued are written.
+        let _ = tokio::time::timeout(RELAY_DRAIN, &mut write_handle).await;
+    }
     write_handle.abort();
 }

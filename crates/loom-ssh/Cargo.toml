@@ -1,0 +1,9 @@
+[package]
+name = "loom-ssh"
+version.workspace = true
+edition.workspace = true
+
+# The ssh pieces both binaries use: the `ssh -W` tunnel, the options of a
+# control connection and the validation every ssh destination goes through.
+[dependencies]
+tokio = { workspace = true }

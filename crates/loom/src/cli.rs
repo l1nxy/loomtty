@@ -332,9 +332,14 @@ pub struct RunArgs {
     /// Working directory: an existing directory on the host, or with
     /// --tree a relative path inside the build directory (default: the
     /// current directory; with --tree its path relative to the repository
-    /// root; on another host without --tree: the server's choice)
+    /// root; on another host without --tree: the directory a Mutagen
+    /// session syncs the current one to, else the server's choice)
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
+    /// On another host: do not look for a Mutagen session (no flush
+    /// before the run, no working directory derived from the current one)
+    #[arg(long)]
+    pub no_sync: bool,
     /// Extra environment variable for the command (repeatable)
     #[arg(long = "env", value_name = "K=V", value_parser = parse_env_pair)]
     pub env: Vec<(String, String)>,
@@ -361,6 +366,11 @@ pub struct RunArgs {
     /// Print one JSON array with an object per host
     #[arg(long)]
     pub json: bool,
+    /// Run without a terminal: the program's stdout and stderr come back
+    /// as they were written, on this command's stdout and stderr (one host
+    /// only; needs loomtty 0.5.0 there)
+    #[arg(long, conflicts_with_all = ["json", "tail", "all", "session"])]
+    pub pipe: bool,
     /// The program and its arguments, passed as they are
     #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM [ARG]...")]
     pub argv: Vec<String>,
@@ -407,6 +417,24 @@ pub enum RunsCommand {
         /// The run: `ID` (this machine) or `HOST:ID`
         #[arg(value_name = "[HOST:]ID")]
         address: String,
+    },
+    /// Wait for a run to end and print its result as `loomtty run` does
+    ///
+    /// Exit status as for `loomtty run`: the command's own code, 124 timed
+    /// out, 125 loomtty-side failure, 126 the program could not start.
+    Wait {
+        /// The run: `ID` (this machine) or `HOST:ID`
+        #[arg(value_name = "[HOST:]ID")]
+        address: String,
+        /// Lines of output to print (default 200)
+        #[arg(long, value_name = "LINES", conflicts_with = "all")]
+        tail: Option<u32>,
+        /// Print the whole output
+        #[arg(long)]
+        all: bool,
+        /// Print a JSON array with one object, as `loomtty run --json`
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1047,7 +1075,8 @@ mod tests {
             "中文",
         ]);
         assert_eq!(a.on, ["build", "mac"]);
-        assert!(a.tree && a.allow_large && a.json && !a.no_wait && !a.all);
+        assert!(a.tree && a.allow_large && a.json && !a.no_wait && !a.all && !a.no_sync);
+        assert!(parse_run(&["--on", "build", "--no-sync", "--", "make"]).no_sync);
         assert_eq!(a.name.as_deref(), Some("feat-x"));
         assert_eq!(a.repo.as_deref(), Some("proj"));
         assert_eq!(a.cwd.as_deref(), Some("sub"));
@@ -1113,6 +1142,23 @@ mod tests {
             run_parse_error(&["run", "--no-wait", "--all", "--", "ls"]),
             ErrorKind::ArgumentConflict
         );
+        for other in [
+            &["--json"][..],
+            &["--tail", "5"],
+            &["--all"],
+            &["--session", "work"],
+        ] {
+            let mut args = vec!["run", "--pipe"];
+            args.extend_from_slice(other);
+            args.extend_from_slice(&["--", "ls"]);
+            assert_eq!(
+                run_parse_error(&args),
+                ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
+        }
+        let a = parse_run(&["--pipe", "--on", "mac", "--no-wait", "--tree", "--", "ls"]);
+        assert!(a.pipe && a.no_wait && a.tree);
         for bad in ["0", "604801", "x"] {
             assert_eq!(
                 run_parse_error(&["run", "--timeout", bad, "--", "ls"]),
@@ -1181,7 +1227,20 @@ mod tests {
                 address: "mac:k3f9a2b8c1d0".into()
             }
         );
+        assert_eq!(
+            parse_runs(&["wait", "mac:k3f9a2b8c1d0", "--tail", "50", "--json"]),
+            RunsCommand::Wait {
+                address: "mac:k3f9a2b8c1d0".into(),
+                tail: Some(50),
+                all: false,
+                json: true
+            }
+        );
         use clap::error::ErrorKind;
+        assert_eq!(
+            run_parse_error(&["runs", "wait", "x", "--tail", "1", "--all"]),
+            ErrorKind::ArgumentConflict
+        );
         assert_eq!(
             run_parse_error(&["runs", "ls", "-n", "0"]),
             ErrorKind::ValueValidation

@@ -18,12 +18,13 @@ The run belongs to the server: losing the connection does not stop it.
 
 ```sh
 loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
-            [--allow-large] [--cwd DIR] [--env K=V]... [--session NAME]
-            [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
-            -- PROGRAM [ARG...]
+            [--allow-large] [--cwd DIR] [--no-sync] [--env K=V]...
+            [--session NAME] [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
+            [--pipe] -- PROGRAM [ARG...]
 loomtty runs ls   [HOST] [-n 20] [--json]
 loomtty runs log  [HOST:]ID [--tail N | --all]
 loomtty runs stop [HOST:]ID
+loomtty runs wait [HOST:]ID [--tail N | --all] [--json]
 ```
 
 `HOST` is a `[[remote.hosts]]` name from the loomtty config, or `local`
@@ -38,6 +39,34 @@ loomtty runs stop [HOST:]ID
   parallel and reports each.
 - You changed code here and want it built there: `--tree` sends the working
   tree; no commit, no copying, no sync tool.
+
+## Mutagen-synced directories
+
+If your working directory is synced to the host by Mutagen, run from inside
+it and leave out `--cwd`: loomtty finds the session (`mutagen sync list`),
+flushes it, and runs in the matching remote directory. stderr says so:
+`[build] mutagen myproj synced; running in D:/work/myproj/crates/x`.
+
+- No need to run `mutagen sync flush` yourself; with `--cwd` inside the
+  session's remote root the flush still happens.
+- A paused session or a failed flush stops the run with 125 (the code did not
+  arrive). Fix the session, or pass `--no-sync` to run on what is there.
+- No line on stderr means no session matched: the command runs in the
+  server's default directory unless you pass `--cwd`.
+
+## Repeated calls are cheap
+
+With a `loomtty-server` 0.5.0 running on this machine, `run`, `runs` and
+`peer` borrow its ssh connection to the host instead of opening their own:
+the first call to a host takes the usual few seconds, later ones within 10
+minutes take well under one. Nothing to do on your side; a call that cannot
+use it connects directly as before (errors then come from ssh). Ctrl+C on a
+call closes its pooled connection rather than reusing it. `[run] pool = false`
+turns this off. The pooled ssh is started by the local server, with its
+environment and its `ssh`; if it cannot log in, every call pays a failed try
+before connecting directly (an unreachable host takes about twice as long to
+report). If remote calls got slower, look for `relay:` lines in the local
+server's log, or set `[run] pool = false`.
 
 ## Passing the command
 
@@ -70,6 +99,37 @@ loomtty runs stop [HOST:]ID
 - A new script created on Windows arrives without its execute bit on
   macOS / Linux: run it as `sh script.sh`.
 - `--tail N` returns at most 512 KiB.
+- From Git Bash on Windows, POSIX paths in arguments are rewritten before
+  loomtty sees them (`/Users/x` to `C:/Program Files/Git/Users/x`, `/tmp` to
+  the Windows temp directory, `/c` to `C:/`, so `cmd /c` breaks); loomtty
+  prints a note when it spots one (not for `/c/x` to `C:/x`). Set
+  `MSYS_NO_PATHCONV=1` for remote POSIX paths and `cmd /c`.
+
+## Output for parsing: `--pipe`
+
+`--pipe` runs the command without a terminal and writes its stdout and stderr
+back exactly as written, to loomtty's own stdout and stderr: no block, no
+`started` line, no wrapping, the two streams apart. Use it when you parse the
+output or redirect it to a file:
+
+```sh
+head=$(loomtty run --pipe --on mac -- git rev-parse HEAD)
+loomtty run --pipe --on build -- cargo metadata --format-version 1 > meta.json
+```
+
+- One host only; not with `--json`, `--tail`, `--all`, `--session` (each is
+  a usage error, exit 2).
+- Same exit codes. loomtty's own messages go to stderr, each line starting
+  with `loomtty: ` (for example `loomtty: [mac] <ID> timed out: ...`); the
+  Mutagen `synced` line is left out.
+- `runs wait ADDR` prints a `--pipe` run the same way (without `--json`,
+  `--tail`, `--all`); `runs log ADDR` prints its whole stdout and stderr.
+- The output arrives after the run ends, up to 64 MiB per stream. Bytes are not
+  converted (a Windows program may write its code page). A background process
+  the command leaves behind is given 3 s, then the run ends without the rest
+  of its output.
+- Needs loomtty 0.5.0 on the host; for build and test logs meant to be read,
+  leave `--pipe` out.
 
 ## Reading the result
 
@@ -113,11 +173,14 @@ the run's address. The run continues on the server:
 loomtty runs log build:k3f9a2b8c1d0       # output so far, or the result
 loomtty runs stop build:k3f9a2b8c1d0      # stop it (exit 3 if it had already ended)
 loomtty runs ls build                     # recent runs and their results
+loomtty runs wait build:k3f9a2b8c1d0      # wait for the end; same output and exit code as run
 ```
 
 For a run you expect to outlast your own tool's timeout, start it with
-`--no-wait` (prints `build:<ID>`), then check back with `runs ls` /
-`runs log` instead of holding a call open for hours.
+`--no-wait` (prints `build:<ID>`), then `loomtty runs wait build:<ID>` (in
+the background if your tool has a time limit) instead of polling `runs ls`.
+`runs wait` on a run that has ended returns at once. It needs loomtty 0.5.0
+on the host; with an older one, poll `runs ls` / `runs log`.
 
 ## `--tree`
 

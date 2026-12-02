@@ -19,10 +19,11 @@ members = [
     "crates/loom-plugin",
     "crates/loom-integration-tests",
     "crates/loom-kcp",
+    "crates/loom-ssh",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -43,6 +44,7 @@ loom-session = { path = "crates/loom-session" }
 loom-procinfo = { path = "crates/loom-procinfo" }
 loom-plugin = { path = "crates/loom-plugin" }
 loom-kcp = { path = "crates/loom-kcp" }
+loom-ssh = { path = "crates/loom-ssh" }
 
 # External
 arboard = { version = "3", features = ["wayland-data-control"] }

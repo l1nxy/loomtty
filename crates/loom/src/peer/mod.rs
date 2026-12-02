@@ -104,6 +104,7 @@ impl<'a> PeerEnv<'a> {
 /// Run a `loomtty peer` subcommand and return the process exit code.
 /// Errors are printed here, as `error: ...` on stderr.
 pub fn run(sub: PeerSubcommand, json: bool, config: &LoomConfig) -> i32 {
+    crate::rpc::use_pool(config.run.pool);
     let env = PeerEnv::from_config(config);
     match run_inner(sub, json, &env) {
         Ok(code) => code,

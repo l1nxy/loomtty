@@ -321,15 +321,20 @@ on that host. The ssh end is that host when its name equals the entry's
   remote root, loomtty runs `mutagen sync flush` on that session first and
   prints `[HOST] mutagen NAME synced; running in DIR` (or just `synced` with
   `--cwd`) on stderr. A paused session or a failed flush (or one over 120 s)
-  stops that host's run with `125`; a session with conflicts gets a warning.
+  stops that host's run with `125`; a session with conflicts after the flush
+  (counted again with `mutagen sync list`) gets a warning. With `--pipe` the
+  `synced` line is not printed and a warning starts with `loomtty: `.
 - No `mutagen` program, no running daemon or no matching session: nothing
   changes.
 
 **Git Bash.** On Windows, under Git Bash (`MSYSTEM` set), an argument for a
-run on another host that starts with the Git install directory (from
-`EXEPATH`), such as `C:/Program Files/Git/Users/me/repo`, gets a note on
-stderr saying Git Bash rewrote `/Users/me/repo`. The argument is passed on
-unchanged. `MSYS_NO_PATHCONV=1` turns the rewriting (and the note) off.
+run on another host that looks rewritten gets a note on stderr: one under
+the Git install directory (from `EXEPATH`), such as
+`C:/Program Files/Git/Users/me/repo` (Git Bash rewrote `/Users/me/repo`),
+one under `TEMP` (rewritten from `/tmp`), and a bare drive such as `C:/`
+(rewritten from `/c`, as in `cmd /c`). `C:/x` from `/c/x` cannot be told
+from a Windows path and gets no note. The argument is passed on unchanged.
+`MSYS_NO_PATHCONV=1` turns the rewriting (and the note) off.
 
 **Output.** After every host has finished, one block per host, in `--on`
 order:
@@ -387,10 +392,12 @@ stdout and stderr are each kept byte for byte on the host (`runs/<id>.out`,
 `runs/<id>.err`, up to 64 MiB each; output past that is dropped and the run
 marked truncated). When it has ended loomtty writes its stdout to its own
 stdout and its stderr to its own stderr, unchanged, and prints no block and no
-`started` line. Its own messages go to stderr starting with `loomtty: `: a
-result other than a normal exit (`loomtty: [HOST] ID timed out: ...`), a
-server message, dropped output or an output read that failed. The exit status
-is as above. With `--no-wait` the run address is printed as usual. On Windows
+`started` line. Its own messages go to stderr, every line starting with
+`loomtty: `: a result other than a normal exit
+(`loomtty: [HOST] ID timed out: ...`), a server message, dropped output, an
+output read that failed, errors, notes and the recovery commands. The exit
+status is as above. `--pipe` takes one host: more in `--on` is a usage error
+(`2`), as are `--json`, `--tail`, `--all` and `--session`. With `--no-wait` the run address is printed as usual. On Windows
 the command is started without a console window, with the same registry
 `PATH` a pane run gets. A process the
 command leaves running may keep its output open: 3 seconds after the command
@@ -441,9 +448,15 @@ the `loomtty-server` on this machine when it runs and is 0.5.0 or newer: it
 keeps the ssh connection to each host open for 10 minutes after use (up to 8
 per host, one command at a time on each, checked with a ping before reuse)
 and passes the command's requests through unchanged, so the remote server may
-be older. Without a usable local server, or with `[run] pool = false`, the
-command opens its own ssh connection as before. A command interrupted before
-it is done does not give its connection back; the local server closes it.
+be older. Without a usable local server (not running, older, no answer
+within 2 s, or no connection within 25 s), or with `[run] pool = false`, the
+command opens its own ssh connection as before. The pooled ssh runs with the
+local server's `ssh` and environment; when it fails, the command's own ssh
+is tried after it, so an unreachable host takes two ssh timeouts to report
+(the server log has a `relay:` line). An idle connection that does not
+answer its ping (3 s) is closed with the host's other idle ones. A command
+interrupted before it is done does not give its connection back; the local
+server closes it.
 See [Running commands](/guide/run#connection-pool).
 
 ### `loomtty runs`

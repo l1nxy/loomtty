@@ -62,7 +62,11 @@ the first call to a host takes the usual few seconds, later ones within 10
 minutes take well under one. Nothing to do on your side; a call that cannot
 use it connects directly as before (errors then come from ssh). Ctrl+C on a
 call closes its pooled connection rather than reusing it. `[run] pool = false`
-turns this off.
+turns this off. The pooled ssh is started by the local server, with its
+environment and its `ssh`; if it cannot log in, every call pays a failed try
+before connecting directly (an unreachable host takes about twice as long to
+report). If remote calls got slower, look for `relay:` lines in the local
+server's log, or set `[run] pool = false`.
 
 ## Passing the command
 
@@ -95,9 +99,11 @@ turns this off.
 - A new script created on Windows arrives without its execute bit on
   macOS / Linux: run it as `sh script.sh`.
 - `--tail N` returns at most 512 KiB.
-- From Git Bash on Windows, POSIX paths in arguments are rewritten to
-  `C:/Program Files/Git/...` before loomtty sees them; loomtty prints a note
-  when it spots one. Set `MSYS_NO_PATHCONV=1` for remote POSIX paths.
+- From Git Bash on Windows, POSIX paths in arguments are rewritten before
+  loomtty sees them (`/Users/x` to `C:/Program Files/Git/Users/x`, `/tmp` to
+  the Windows temp directory, `/c` to `C:/`, so `cmd /c` breaks); loomtty
+  prints a note when it spots one (not for `/c/x` to `C:/x`). Set
+  `MSYS_NO_PATHCONV=1` for remote POSIX paths and `cmd /c`.
 
 ## Output for parsing: `--pipe`
 
@@ -111,9 +117,11 @@ head=$(loomtty run --pipe --on mac -- git rev-parse HEAD)
 loomtty run --pipe --on build -- cargo metadata --format-version 1 > meta.json
 ```
 
-- One host only; not with `--json`, `--tail`, `--all`, `--session`.
-- Same exit codes. loomtty's own messages go to stderr starting with
-  `loomtty: ` (for example `loomtty: [mac] <ID> timed out: ...`).
+- One host only; not with `--json`, `--tail`, `--all`, `--session` (each is
+  a usage error, exit 2).
+- Same exit codes. loomtty's own messages go to stderr, each line starting
+  with `loomtty: ` (for example `loomtty: [mac] <ID> timed out: ...`); the
+  Mutagen `synced` line is left out.
 - `runs wait ADDR` prints a `--pipe` run the same way (without `--json`,
   `--tail`, `--all`); `runs log ADDR` prints its whole stdout and stderr.
 - The output arrives after the run ends, up to 64 MiB per stream. Bytes are not

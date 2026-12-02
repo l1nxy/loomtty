@@ -123,8 +123,8 @@ sync sessions (`mutagen sync list`):
   with `--cwd`) is inside such a session's remote root, loomtty runs
   `mutagen sync flush` on it first, so the host has your latest edits. If the
   flush fails (session paused, host unreachable, over 120 s) the run does not
-  start and loomtty exits with `125`. A session with conflicts gets a warning,
-  and the run goes ahead.
+  start and loomtty exits with `125`. A session with conflicts after the
+  flush gets a warning, and the run goes ahead.
 - **Matching the host.** Mutagen names an ssh host; it is the same machine as
   a `[[remote.hosts]]` entry when it equals the entry's `name`, its `host`
   without `user@`, or when `ssh -G` resolves both to the same host name and
@@ -150,10 +150,11 @@ loomtty run --pipe --on build -- cargo metadata --format-version 1 > meta.json 2
   dropped). Once it has ended, loomtty writes them to its own stdout and
   stderr. Nothing is converted: a Windows program may write its console code
   page, not UTF-8.
-- No result block and no `started` line. stderr carries only the command's
-  stderr and loomtty's own messages, which start with `loomtty: `. The exit
-  status is as without `--pipe`.
-- One host per run, and not with `--json`, `--tail`, `--all` or `--session`.
+- No result block, no `started` line and no Mutagen `synced` line. stderr
+  carries only the command's stderr and loomtty's own messages, every line of
+  which starts with `loomtty: `. The exit status is as without `--pipe`.
+- One host per run, and not with `--json`, `--tail`, `--all` or `--session`
+  (each of these is a usage error, exit status `2`).
   `--tree`, `--cwd`, `--env`, `--timeout` and `--no-wait` work as usual.
 - `runs wait ADDR` prints a `--pipe` run's output the same way (without
   `--json`, `--tail` or `--all`), and `runs log ADDR` writes all of its stdout
@@ -177,16 +178,25 @@ machine, which keeps it open for the next command:
   first command to a host opens a new ssh connection as before; later ones
   within 10 minutes reuse it.
 - A connection serves one command at a time (a run being waited for keeps
-  it); up to 8 per host. Before reuse it is checked with a ping, so one left
-  dead by sleep or a network change is replaced.
+  it); up to 8 per host. Before reuse it is checked with a ping (up to 3
+  seconds), so one left dead by sleep or a network change is replaced; the
+  host's other unused connections are closed with it.
 - A command interrupted with Ctrl+C or killed does not give its connection
   back: the local server closes it.
 - An unused connection closes after 10 minutes. While it is open, the remote
   server counts it as a connected client, which can delay that server's
   idle shutdown by up to 10 minutes.
 - When the local server is not running (it is not started for this), is
-  older than 0.5.0, or cannot provide a connection, the command opens its
-  own ssh connection as before, and any ssh error comes from that one.
+  older than 0.5.0, does not answer within 2 seconds, or cannot provide a
+  connection within 25 seconds, the command opens its own ssh connection as
+  before, and any ssh error comes from that one.
+- The pooled ssh is started by the local server: with the `ssh` on its
+  `PATH` and its environment (for example its `SSH_AUTH_SOCK`), not your
+  shell's. When it cannot connect, the command tries again with its own ssh,
+  so a host that is down takes about twice as long to report (two ssh
+  timeouts), and if only the server's ssh cannot log in, every command pays
+  that failed try first. If commands to a host got slower, look for
+  `relay:` lines in the local server's log, or turn the pool off.
 - Only the local server needs 0.5.0; the remote server may be older.
 - `[run] pool = false` in your config turns this off. No port is opened for
   the pool: it uses the same `ssh -W` connections, held by your own local
@@ -220,11 +230,14 @@ machine, which keeps it open for the next command:
   without its execute bit on macOS or Linux (Windows has none to send): run it
   as `sh script.sh`, or commit it with `git update-index --chmod=+x`.
 - **Git Bash paths.** Git Bash rewrites an argument like `/Users/me/repo`
-  into `C:/Program Files/Git/Users/me/repo` before loomtty starts. For a run
-  on another host loomtty prints a note when it sees such an argument (in
-  `--cwd` or after `--`), but leaves it as it is: on a Windows host it may be
-  what you meant. Set `MSYS_NO_PATHCONV=1`, or run from PowerShell, to pass
-  POSIX paths through unchanged.
+  into `C:/Program Files/Git/Users/me/repo` before loomtty starts, `/tmp`
+  into the Windows temp directory, and `/c` into `C:/` (so `cmd /c` reaches
+  the host as `cmd C:/`, which waits at a prompt). For a run on another host
+  loomtty prints a note when it sees such an argument (in `--cwd` or after
+  `--`), but leaves it as it is: on a Windows host it may be what you meant.
+  `/c/x` becomes `C:/x`, which looks like any Windows path, so it gets no
+  note. Set `MSYS_NO_PATHCONV=1`, or run from PowerShell, to pass POSIX paths
+  through unchanged.
 - **Size.** `--tail N` returns at most 512 KiB; use `runs log ID --all` for
   the whole log.
 - **Clients older than 0.4.0** connected to a 0.4.0 server do not see the

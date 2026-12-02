@@ -33,7 +33,7 @@ pub mod remote_tools {
     pub use loom_app::app::{DisconnectReason, ServerEvent};
     pub use loom_config::schema::RemoteTransport;
 }
-mod remote_validate;
+use loom_ssh::validate as remote_validate;
 mod web;
 
 use anyhow::Result;

@@ -12,12 +12,18 @@
 //! [`Conversation`] keeps the connection open for several requests and
 //! replies (`RunStart` -> `RunStarted` -> `RunFinished` -> `RunLogRead` ->
 //! `RunLogChunk` ...).
+//!
+//! A remote host is reached through the local server's connection pool
+//! when it can (`RelayOpen`, see [`Conversation::connect`]), else with a
+//! new ssh connection.
 
-use crate::connection::{SshTunnel, classify_ssh_stderr};
+use crate::connection::classify_ssh_stderr;
 use loom_protocol::codec;
 use loom_protocol::message::{ClientMessage, ServerMessage};
+use loom_ssh::SshTunnel;
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -25,22 +31,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(windows)]
 const PIPE_BUSY_RETRY: Duration = Duration::from_secs(1);
 
-/// ssh options for a control connection: never prompt (an agent cannot
-/// answer), fail fast on an unreachable host, accept a first-seen host key
-/// the same way `loomtty remote`'s probe does, and keep a long quiet wait
-/// (`recv --wait`, a long `run`) from being cut by a middlebox.
-pub(crate) const SSH_OPTS: &[&str] = &[
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "StrictHostKeyChecking=accept-new",
-    "-o",
-    "ServerAliveInterval=30",
-    "-o",
-    "ServerAliveCountMax=3",
-];
+/// How long the local server gets to lend a pooled connection before the
+/// command connects directly. A new one takes an ssh connect (at most 10 s,
+/// see `loom_ssh::SSH_OPTS`) and the remote's hello; the server gives up
+/// on those after 20 s.
+const RELAY_OPEN_LIMIT: Duration = Duration::from_secs(25);
+
+/// How long `RelayClose` gets to reach the local server.
+const RELAY_CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// `[run] pool`: whether [`Conversation::connect`] tries the local
+/// server's connection pool for a remote host.
+static USE_POOL: AtomicBool = AtomicBool::new(true);
+
+/// Set `[run] pool` for this process (`run`, `runs` and `peer` do, from
+/// the config they load).
+pub(crate) fn use_pool(on: bool) {
+    USE_POOL.store(on, Ordering::Relaxed);
+}
 
 /// What a feature needs from the connection.
 #[derive(Debug)]
@@ -91,6 +99,13 @@ pub(crate) const RUN_WAIT: Protocol = Protocol {
     replies: RUN_REPLIES,
 };
 
+/// `RelayOpen` to the local server.
+const RELAY: Protocol = Protocol {
+    feature: "the connection pool",
+    min_version: codec::VERSION_0_5_0,
+    replies: &["RelayReady", "Error"],
+};
+
 /// Where a request goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -134,7 +149,7 @@ pub(crate) enum ExchangeError {
     Io(io::Error),
     /// No reply within the given time.
     TimedOut(Duration),
-    /// ssh reported a fatal error on stderr (see [`ssh_gave_up`]).
+    /// ssh reported a fatal error on stderr (see [`loom_ssh::ssh_gave_up`]).
     SshGaveUp,
 }
 
@@ -205,12 +220,21 @@ pub(crate) struct Conversation {
     proto: &'static Protocol,
     target: Target,
     tunnel: Option<SshTunnel>,
+    /// Through the local server's connection pool: the remote server's
+    /// version from `RelayReady`.
+    relayed: Option<u32>,
 }
 
 impl Conversation {
     /// Open the transport to `target` (local socket or ssh). The
     /// handshake is a separate step ([`Conversation::handshake`]) so a
     /// caller can bound it with its own deadline.
+    ///
+    /// A remote host goes through the local server's connection pool when
+    /// `[run] pool` is on (see [`use_pool`]) and a local server of 0.5.0 or newer is running
+    /// (it is not started for this). If that fails in any way the command
+    /// connects with its own ssh, as without the pool, and errors (ssh's
+    /// included) come from that connection.
     pub(crate) async fn connect(
         target: &Target,
         proto: &'static Protocol,
@@ -230,7 +254,12 @@ impl Conversation {
             Target::Ssh(t) => {
                 crate::remote_validate::validate_fields(&t.host, t.port, t.ssh_port)
                     .map_err(|e| format!("invalid [[remote.hosts]] entry {:?}: {e}", t.name))?;
-                let mut tunnel = SshTunnel::spawn(&t.host, t.port, t.ssh_port, SSH_OPTS)
+                if USE_POOL.load(Ordering::Relaxed)
+                    && let Some(conv) = Self::through_pool(t, proto).await
+                {
+                    return Ok(conv);
+                }
+                let mut tunnel = SshTunnel::spawn(&t.host, t.port, t.ssh_port, loom_ssh::SSH_OPTS)
                     .await
                     .map_err(|e| {
                         if e.kind() == io::ErrorKind::NotFound {
@@ -251,6 +280,48 @@ impl Conversation {
         }
     }
 
+    /// Borrow a connection to `t` from the local server's pool; `None`
+    /// when that does not work out.
+    async fn through_pool(t: &SshTarget, proto: &'static Protocol) -> Option<Conversation> {
+        let attempt = async {
+            let stream = connect_local().await.ok()?;
+            let (reader, writer) = tokio::io::split(stream);
+            Self::relay(Box::new(reader), Box::new(writer), t, proto).await
+        };
+        tokio::time::timeout(RELAY_OPEN_LIMIT, attempt)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Hello to the local server over `reader` / `writer`, then
+    /// `RelayOpen` for `t`. `None` for a server older than 0.5.0, an
+    /// `Error` reply or a failed connection.
+    async fn relay(
+        reader: BoxRead,
+        writer: BoxWrite,
+        t: &SshTarget,
+        proto: &'static Protocol,
+    ) -> Option<Conversation> {
+        let mut conv = Self::over(reader, writer, proto, Target::Ssh(t.clone()), None);
+        handshake(&mut conv.reader, &mut conv.writer, &RELAY)
+            .await
+            .ok()?;
+        let open = ClientMessage::RelayOpen {
+            host: t.host.clone(),
+            port: t.port,
+            ssh_port: t.ssh_port,
+        };
+        send_msg(&mut conv.writer, &open).await.ok()?;
+        match read_reply(&mut conv.reader, &RELAY).await.ok()? {
+            ServerMessage::RelayReady { version } => {
+                conv.relayed = Some(version);
+                Some(conv)
+            }
+            _ => None,
+        }
+    }
+
     /// A conversation over any byte stream (tests use in-memory pipes).
     pub(crate) fn over(
         reader: BoxRead,
@@ -265,11 +336,19 @@ impl Conversation {
             proto,
             target,
             tunnel,
+            relayed: None,
         }
     }
 
-    /// Hello, and check the server is new enough for the protocol.
+    /// Hello, and check the server is new enough for the protocol. Through
+    /// the pool the hello is done already: only the version is checked.
     pub(crate) async fn handshake(&mut self) -> Result<(), ExchangeError> {
+        if let Some(version) = self.relayed {
+            if version < self.proto.min_version {
+                return Err(ExchangeError::TooOld(version));
+            }
+            return Ok(());
+        }
         let Conversation {
             reader,
             writer,
@@ -297,14 +376,23 @@ impl Conversation {
         guard(tunnel.as_ref(), read_reply(reader, proto)).await
     }
 
-    /// End a healthy conversation.
+    /// End a healthy conversation: no request may be waiting for a reply.
+    /// A pooled connection goes back to the pool.
     pub(crate) async fn close(self) {
         let Conversation {
             reader,
-            writer,
+            mut writer,
             tunnel,
+            relayed,
             ..
         } = self;
+        if relayed.is_some() {
+            let _ = within(
+                Some(RELAY_CLOSE_LIMIT),
+                send_msg(&mut writer, &ClientMessage::RelayClose),
+            )
+            .await;
+        }
         drop(reader);
         drop(writer);
         if let Some(tunnel) = tunnel {
@@ -312,7 +400,8 @@ impl Conversation {
         }
     }
 
-    /// End the conversation after `e` and describe what went wrong.
+    /// End the conversation after `e` and describe what went wrong. A
+    /// pooled connection is not given back (the local server closes it).
     pub(crate) async fn fail(self, e: ExchangeError) -> String {
         let Conversation {
             reader,
@@ -320,6 +409,7 @@ impl Conversation {
             proto,
             target,
             tunnel,
+            ..
         } = self;
         drop(reader);
         drop(writer);
@@ -334,7 +424,7 @@ impl Conversation {
     }
 }
 
-/// `fut`, cut short when ssh gives up (see [`wait_for_ssh_to_give_up`]).
+/// `fut`, cut short when ssh gives up (see [`SshTunnel::gave_up`]).
 async fn guard<T>(
     tunnel: Option<&SshTunnel>,
     fut: impl Future<Output = Result<T, ExchangeError>>,
@@ -343,42 +433,9 @@ async fn guard<T>(
         None => fut.await,
         Some(tunnel) => tokio::select! {
             result = fut => result,
-            () = wait_for_ssh_to_give_up(tunnel) => Err(ExchangeError::SshGaveUp),
+            () = tunnel.gave_up() => Err(ExchangeError::SshGaveUp),
         },
     }
-}
-
-/// Resolve once ssh's stderr shows a fatal error. Win32-OpenSSH's ssh.exe
-/// does not exit after one while its stdin pipe is open, so its stdout
-/// never reaches EOF and the exchange alone would wait for the deadline.
-async fn wait_for_ssh_to_give_up(tunnel: &SshTunnel) {
-    loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if ssh_gave_up(&tunnel.stderr_so_far()) {
-            // Let the rest of the error (ssh writes it line by line) arrive.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            return;
-        }
-    }
-}
-
-/// Whether ssh's stderr contains a line ssh prints only when it gives up.
-/// Warnings that ssh survives (e.g. `Load key "...": Permission denied`)
-/// do not count.
-pub(crate) fn ssh_gave_up(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        let l = line.trim().to_ascii_lowercase();
-        l.contains("stdio forwarding failed")
-            || l.contains("administratively prohibited")
-            || l.contains(": permission denied (")
-            || l.contains("could not resolve hostname")
-            || l.contains("host key verification failed")
-            || l.starts_with("ssh: connect to host")
-            || l.starts_with("banner exchange:")
-            || l.starts_with("kex_exchange_identification:")
-            || l.starts_with("connection closed by")
-            || l.starts_with("connection reset by")
-    })
 }
 
 /// Open the local server connection. On Windows a busy pipe (another
@@ -563,7 +620,7 @@ async fn read_server_msg<R: AsyncRead + Unpin>(
     if tag != codec::TAG_SERVER_MSG {
         return Ok(None);
     }
-    match variant_name(&payload) {
+    match codec::variant_name(&payload) {
         Some(name) if proto.replies.contains(&name) => match rmp_serde::from_slice(&payload) {
             Ok(msg) => Ok(Some(msg)),
             Err(e) => Err(io::Error::new(
@@ -576,42 +633,6 @@ async fn read_server_msg<R: AsyncRead + Unpin>(
         },
         _ => Ok(None),
     }
-}
-
-/// The variant name of an encoded `ServerMessage`, without decoding the
-/// rest. rmp-serde writes a unit variant as its name (a string) and any
-/// other variant as a one-entry map keyed by its name.
-fn variant_name(payload: &[u8]) -> Option<&str> {
-    let (&marker, rest) = payload.split_first()?;
-    let rest = match marker {
-        // fixmap with one entry
-        0x81 => rest,
-        // map16 / map32 with one entry
-        0xde if rest.get(..2)? == [0, 1] => &rest[2..],
-        0xdf if rest.get(..4)? == [0, 0, 0, 1] => &rest[4..],
-        _ => payload,
-    };
-    msgpack_str(rest)
-}
-
-/// A MessagePack string (fixstr / str8 / str16 / str32) at the start of
-/// `bytes`.
-fn msgpack_str(bytes: &[u8]) -> Option<&str> {
-    let (&marker, rest) = bytes.split_first()?;
-    let (len, rest) = match marker {
-        0xa0..=0xbf => (usize::from(marker & 0x1f), rest),
-        0xd9 => (usize::from(*rest.first()?), &rest[1..]),
-        0xda => {
-            let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?);
-            (usize::from(len), &rest[2..])
-        }
-        0xdb => {
-            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
-            (usize::try_from(len).ok()?, &rest[4..])
-        }
-        _ => return None,
-    };
-    std::str::from_utf8(rest.get(..len)?).ok()
 }
 
 fn after_handshake(e: io::Error) -> ExchangeError {
@@ -985,7 +1006,7 @@ pub(crate) mod tests {
         assert_eq!(error[..7], [0x81, 0xa5, b'E', b'r', b'r', b'o', b'r']);
         let shutdown = rmp_serde::to_vec(&ServerMessage::ServerShutdown).unwrap();
         assert_eq!(shutdown[0], 0xa0 | 14);
-        assert_eq!(variant_name(&shutdown), Some("ServerShutdown"));
+        assert_eq!(codec::variant_name(&shutdown), Some("ServerShutdown"));
 
         let replies = [
             ServerMessage::PeerSendResult {
@@ -1014,28 +1035,28 @@ pub(crate) mod tests {
                 PEER.replies
                     .iter()
                     .copied()
-                    .find(|&n| variant_name(&bytes) == Some(n))
+                    .find(|&n| codec::variant_name(&bytes) == Some(n))
                     .unwrap_or_else(|| panic!("no name read from {r:?}"))
             })
             .collect();
         assert_eq!(names, PEER.replies);
 
         // str8 / str16 names and map16 / map32 headers.
-        assert_eq!(variant_name(&[0xd9, 2, b'h', b'i']), Some("hi"));
+        assert_eq!(codec::variant_name(&[0xd9, 2, b'h', b'i']), Some("hi"));
         assert_eq!(
-            variant_name(&[0xde, 0, 1, 0xda, 0, 2, b'h', b'i']),
+            codec::variant_name(&[0xde, 0, 1, 0xda, 0, 2, b'h', b'i']),
             Some("hi")
         );
         assert_eq!(
-            variant_name(&[0xdf, 0, 0, 0, 1, 0xdb, 0, 0, 0, 2, b'h', b'i']),
+            codec::variant_name(&[0xdf, 0, 0, 0, 1, 0xdb, 0, 0, 0, 2, b'h', b'i']),
             Some("hi")
         );
         // Truncated, not a map of one, not a string.
-        assert_eq!(variant_name(&[0x81, 0xa5, b'E']), None);
-        assert_eq!(variant_name(&[0x82, 0xa1, b'a']), None);
-        assert_eq!(variant_name(&[0xde, 0]), None);
-        assert_eq!(variant_name(&[0x93]), None);
-        assert_eq!(variant_name(&[]), None);
+        assert_eq!(codec::variant_name(&[0x81, 0xa5, b'E']), None);
+        assert_eq!(codec::variant_name(&[0x82, 0xa1, b'a']), None);
+        assert_eq!(codec::variant_name(&[0xde, 0]), None);
+        assert_eq!(codec::variant_name(&[0x93]), None);
+        assert_eq!(codec::variant_name(&[]), None);
     }
 
     #[test]
@@ -1082,7 +1103,7 @@ pub(crate) mod tests {
         let names: Vec<String> = replies
             .iter()
             .map(|r| {
-                variant_name(&rmp_serde::to_vec(r).unwrap())
+                codec::variant_name(&rmp_serde::to_vec(r).unwrap())
                     .unwrap()
                     .to_string()
             })
@@ -1234,14 +1255,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ssh_options_keep_quiet_connections_alive() {
-        let joined = SSH_OPTS.join(" ");
-        assert!(joined.contains("ServerAliveInterval=30"));
-        assert!(joined.contains("ServerAliveCountMax=3"));
-        assert!(joined.contains("BatchMode=yes"));
-    }
-
-    #[test]
     fn ssh_forward_failures_are_recognised() {
         let t = ssh_target();
         let refused = "channel 0: open failed: connect failed: Connection refused\r\n\
@@ -1273,27 +1286,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fatal_ssh_errors_are_told_apart_from_warnings() {
-        for fatal in [
-            "banner exchange: Connection to UNKNOWN port -1: Connection refused\r\n",
-            "nobody@127.0.0.1: Permission denied (publickey,password).\n",
-            "ssh: connect to host build.example port 22: Connection timed out\n",
-            "ssh: Could not resolve hostname nope: Name or service not known\n",
-            "Host key verification failed.\n",
-            "channel 0: open failed: connect failed: Connection refused\nstdio forwarding failed\n",
-            "kex_exchange_identification: read: Connection reset by peer\n",
-        ] {
-            assert!(ssh_gave_up(fatal), "{fatal}");
-        }
-        for survivable in [
-            "",
-            "Load key \"C:\\\\Users\\\\me/.ssh/id_rsa\": Permission denied\n",
-            "Warning: Permanently added 'build.example' (ED25519) to the list of known hosts.\n",
-            // "open failed" alone: ssh still prints the final line next.
-            "channel 0: open failed: connect failed: Connection refused\n",
-        ] {
-            assert!(!ssh_gave_up(survivable), "{survivable}");
-        }
+    fn a_fatal_ssh_error_is_described_by_ssh() {
         assert!(
             describe_ssh_error(
                 &ExchangeError::SshGaveUp,
@@ -1364,5 +1357,106 @@ pub(crate) mod tests {
             ),
             "the server at build (me@build.example) is loomtty 0.4.0; runs wait needs 0.5.0 or newer"
         );
+    }
+
+    /// A fake local server for `Conversation::relay`: announces
+    /// `local_version`, then answers the `RelayOpen` with `reply` (if any)
+    /// and records every later client message.
+    async fn relay_fake(
+        local_version: u32,
+        reply: Option<ServerMessage>,
+        proto: &'static Protocol,
+    ) -> (
+        Option<Conversation>,
+        tokio::task::JoinHandle<Vec<ClientMessage>>,
+    ) {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let (mut sr, mut sw) = tokio::io::split(server);
+            codec::read_client_hello(&mut sr).await.unwrap();
+            write_server_hello(&mut sw, local_version).await;
+            let mut seen = Vec::new();
+            while let Ok(Frame::ClientMsg(m)) = codec::read_frame(&mut sr).await {
+                let opened = matches!(m, ClientMessage::RelayOpen { .. });
+                seen.push(m);
+                if opened && let Some(reply) = &reply {
+                    codec::encode_server_msg(&mut sw, reply).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+                if let Some(ClientMessage::RunStop { id }) = seen.last() {
+                    let reply = ServerMessage::RunStopReply {
+                        id: id.clone(),
+                        stopped: true,
+                    };
+                    codec::encode_server_msg(&mut sw, &reply).await.unwrap();
+                    sw.flush().await.unwrap();
+                }
+            }
+            seen
+        });
+        let (cr, cw) = tokio::io::split(client);
+        let conv = Conversation::relay(Box::new(cr), Box::new(cw), &ssh_target(), proto).await;
+        (conv, server)
+    }
+
+    #[tokio::test]
+    async fn a_pooled_conversation_skips_the_hello_and_gives_the_connection_back() {
+        let ready = ServerMessage::RelayReady {
+            version: codec::pack_version(0, 4, 0),
+        };
+        let (conv, server) = relay_fake(current_version(), Some(ready), &RUN).await;
+        let mut conv = conv.expect("relayed");
+        conv.handshake().await.unwrap();
+        conv.send(&ClientMessage::RunStop { id: "x".into() })
+            .await
+            .unwrap();
+        assert!(matches!(
+            conv.recv().await.unwrap(),
+            ServerMessage::RunStopReply { stopped: true, .. }
+        ));
+        conv.close().await;
+        let seen = server.await.unwrap();
+        assert!(matches!(
+            &seen[..],
+            [
+                ClientMessage::RelayOpen { host, port: 7890, ssh_port: 22 },
+                ClientMessage::RunStop { .. },
+                ClientMessage::RelayClose,
+            ] if host == "me@build.example"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_pooled_conversation_does_not_give_the_connection_back() {
+        let ready = ServerMessage::RelayReady {
+            version: codec::pack_version(0, 4, 0),
+        };
+        let (conv, server) = relay_fake(current_version(), Some(ready), &RUN_WAIT).await;
+        let mut conv = conv.expect("relayed");
+        // The remote server's version decides, as over ssh.
+        let e = conv.handshake().await.unwrap_err();
+        assert!(matches!(e, ExchangeError::TooOld(_)));
+        let message = conv.fail(e).await;
+        assert_eq!(
+            message,
+            "the server at build (me@build.example) is loomtty 0.4.0; runs wait needs 0.5.0 or newer"
+        );
+        let seen = server.await.unwrap();
+        assert!(matches!(&seen[..], [ClientMessage::RelayOpen { .. }]));
+    }
+
+    #[tokio::test]
+    async fn the_pool_is_skipped_for_an_old_local_server_or_an_error() {
+        // 0.4.0 does not know RelayOpen: nothing is sent after the hello.
+        let (conv, server) = relay_fake(codec::pack_version(0, 4, 0), None, &RUN).await;
+        assert!(conv.is_none());
+        assert!(server.await.unwrap().is_empty());
+
+        let refused = ServerMessage::Error {
+            message: "relay: all 8 pooled connections to me@build.example are in use".into(),
+        };
+        let (conv, server) = relay_fake(current_version(), Some(refused), &RUN).await;
+        assert!(conv.is_none());
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 }

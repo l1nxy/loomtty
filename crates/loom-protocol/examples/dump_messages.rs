@@ -629,6 +629,20 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
             },
             r#"{ tag: "RunWait", id: "k3f9a2b8c1d0" }"#,
         ),
+        (
+            "RelayOpen",
+            ClientMessage::RelayOpen {
+                host: "me@build.example".into(),
+                port: 7890,
+                ssh_port: 22,
+            },
+            r#"{ tag: "RelayOpen", host: "me@build.example", port: 7890, sshPort: 22 }"#,
+        ),
+        (
+            "RelayClose",
+            ClientMessage::RelayClose,
+            r#"{ tag: "RelayClose" }"#,
+        ),
     ];
 
     cases
@@ -964,6 +978,13 @@ fn server_fixtures() -> Vec<(&'static str, String, String)> {
                 stopped: false,
             },
             r#"{ tag: "RunStopReply", id: "k3f9a2b8c1d0", stopped: false }"#,
+        ),
+        (
+            "RelayReady",
+            ServerMessage::RelayReady {
+                version: 0x0005_0000,
+            },
+            r#"{ tag: "RelayReady", version: 327680 }"#,
         ),
     ];
     cases

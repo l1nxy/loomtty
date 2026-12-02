@@ -28,7 +28,7 @@ pub use frame::{
     Frame, MAX_CONTROL_FRAME_LEN, MAX_DATA_FRAME_LEN, TAG_CELL_DELTA, TAG_CELL_DELTA_LZ4,
     TAG_CLIENT_MSG, TAG_FULL_PANE_SYNC, TAG_FULL_PANE_SYNC_LZ4, TAG_SERVER_MSG, encode_client_msg,
     encode_server_msg, frame_full_pane_sync, frame_server_msg, frame_server_msg_into, read_frame,
-    read_frame_reuse,
+    read_frame_reuse, read_raw_frame, variant_name,
 };
 pub use full_sync::{
     PreparedPaneSync, decode_full_pane_sync, decode_full_pane_sync_borrowed,

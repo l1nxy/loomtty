@@ -623,6 +623,22 @@ pub enum ClientMessage {
     RunWait {
         id: String,
     },
+    /// Borrow a connection to the loomtty-server at `host` (an ssh
+    /// destination; its `[remote] port` is `port`) from the local server's
+    /// connection pool. Answered with [`ServerMessage::RelayReady`], after
+    /// which every frame on this connection is passed through unchanged in
+    /// both directions until [`ClientMessage::RelayClose`]; or with
+    /// [`ServerMessage::Error`]. Only the local socket / pipe accepts it.
+    /// Needs a server of at least `VERSION_0_5_0`.
+    RelayOpen {
+        host: String,
+        port: u16,
+        ssh_port: u16,
+    },
+    /// End a relay and give its connection back to the pool. Sent only
+    /// when no request is waiting for a reply; a client that disconnects
+    /// without it gets its connection closed instead.
+    RelayClose,
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).
@@ -810,6 +826,10 @@ pub enum ServerMessage {
     /// Reply to [`ClientMessage::RunStop`]. `stopped` is `false` when the
     /// run had already ended (or its end reason was already decided).
     RunStopReply { id: String, stopped: bool },
+    /// Reply to [`ClientMessage::RelayOpen`]: the relay is up. `version` is
+    /// the remote server's packed package version from its hello; the
+    /// remote's own hello is not repeated.
+    RelayReady { version: u32 },
 }
 
 /// Outcome of a [`ClientMessage::PeerSend`].

@@ -133,6 +133,33 @@ sync sessions (`mutagen sync list`):
   Mutagen daemon (loomtty does not start it) or a matching session, `run`
   behaves as it would without Mutagen.
 
+## Connection pool
+
+Opening an ssh connection takes a few seconds, most of the fixed cost of a
+run on another host. `loomtty run`, `runs` and `peer` exit after one
+command, so they leave the connection to the `loomtty-server` on this
+machine, which keeps it open for the next command:
+
+- A command asks the local server for a connection to the host and sends
+  its requests through it; the local server passes them on unchanged. The
+  first command to a host opens a new ssh connection as before; later ones
+  within 10 minutes reuse it.
+- A connection serves one command at a time (a run being waited for keeps
+  it); up to 8 per host. Before reuse it is checked with a ping, so one left
+  dead by sleep or a network change is replaced.
+- A command interrupted with Ctrl+C or killed does not give its connection
+  back: the local server closes it.
+- An unused connection closes after 10 minutes. While it is open, the remote
+  server counts it as a connected client, which can delay that server's
+  idle shutdown by up to 10 minutes.
+- When the local server is not running (it is not started for this), is
+  older than 0.5.0, or cannot provide a connection, the command opens its
+  own ssh connection as before, and any ssh error comes from that one.
+- Only the local server needs 0.5.0; the remote server may be older.
+- `[run] pool = false` in your config turns this off. No port is opened for
+  the pool: it uses the same `ssh -W` connections, held by your own local
+  server.
+
 ## Limits
 
 - **The command's environment comes from the server.** The command inherits
@@ -174,7 +201,7 @@ sync sessions (`mutagen sync list`):
 ## Requirements
 
 - loomtty 0.4.0 or newer on both ends; `runs wait` needs 0.5.0 on the host
-  that runs the command.
+  that runs the command, the connection pool 0.5.0 on this machine.
 - On each remote host, `[remote] enabled = true` and a running
   `loomtty-server`, reachable over ssh without a password prompt (keys or an
   agent), as for [remote attach](/guide/remote-attach).

@@ -1479,6 +1479,9 @@ async fn frame_roundtrip_server_message_variants() {
             id: "k3f9a2b8c1d0".to_string(),
             stopped: true,
         },
+        ServerMessage::RelayReady {
+            version: VERSION_0_5_0,
+        },
     ];
 
     for msg in cases {
@@ -1675,6 +1678,12 @@ async fn frame_roundtrip_client_message_variants() {
         ClientMessage::RunWait {
             id: "k3f9a2b8c1d0".to_string(),
         },
+        ClientMessage::RelayOpen {
+            host: "me@build.example".to_string(),
+            port: 7890,
+            ssh_port: 22,
+        },
+        ClientMessage::RelayClose,
     ];
 
     for msg in cases {
@@ -1686,6 +1695,35 @@ async fn frame_roundtrip_client_message_variants() {
             other => panic!("expected client message frame, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn raw_frames_come_back_byte_for_byte() {
+    let mut wire = Vec::new();
+    encode_client_msg(&mut wire, &ClientMessage::RelayClose)
+        .await
+        .unwrap();
+    wire.extend(build_frame(TAG_CELL_DELTA, &[0xff, 0x00, 0x80]).unwrap());
+    wire.extend(build_frame(TAG_SERVER_MSG, &[]).unwrap());
+    let mut r = &wire[..];
+    let mut frames = Vec::new();
+    for _ in 0..3 {
+        frames.push(read_raw_frame(&mut r).await.unwrap());
+    }
+    assert_eq!(frames.concat(), wire);
+    assert_eq!(variant_name(&frames[0][5..]), Some("RelayClose"));
+    assert_eq!(variant_name(&frames[2][5..]), None);
+
+    // The size limits and the tag check of `read_frame` apply.
+    let mut big = vec![TAG_CLIENT_MSG];
+    big.extend((MAX_CONTROL_FRAME_LEN + 1).to_le_bytes());
+    assert!(read_raw_frame(&mut &big[..]).await.is_err());
+    let unknown = build_frame(0x7f, b"x").unwrap();
+    assert!(read_raw_frame(&mut &unknown[..]).await.is_err());
+    // A cut payload is an error, not a short frame.
+    let mut short = build_frame(TAG_CELL_DELTA, &[1, 2, 3]).unwrap();
+    short.pop();
+    assert!(read_raw_frame(&mut &short[..]).await.is_err());
 }
 
 // ═══════════════════════════════════════════════════════════════════

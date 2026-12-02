@@ -121,6 +121,8 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "RunLogRead", ordinal: 55, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "range", jsName: "range", type: { kind: "ref", name: "RunLogRange" } }, ] } },
     { name: "RunStop", ordinal: 56, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, ] } },
     { name: "RunWait", ordinal: 57, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, ] } },
+    { name: "RelayOpen", ordinal: 58, shape: { kind: "struct", fields: [{ name: "host", jsName: "host", type: { kind: "str" } }, { name: "port", jsName: "port", type: { kind: "u16" } }, { name: "ssh_port", jsName: "sshPort", type: { kind: "u16" } }, ] } },
+    { name: "RelayClose", ordinal: 59, shape: { kind: "unit-struct" } },
   ] },
   ColumnState: { kind: "struct", fields: [
     { name: "tiles", jsName: "tiles", type: { kind: "seq", of: { kind: "ref", name: "TileState" } } },
@@ -285,6 +287,7 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "RunList", ordinal: 35, shape: { kind: "struct", fields: [{ name: "runs", jsName: "runs", type: { kind: "seq", of: { kind: "ref", name: "RunInfo" } } }, ] } },
     { name: "RunLogChunk", ordinal: 36, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "offset", jsName: "offset", type: { kind: "u64" } }, { name: "next_offset", jsName: "nextOffset", type: { kind: "u64" } }, { name: "data", jsName: "data", type: { kind: "str" } }, { name: "eof", jsName: "eof", type: { kind: "bool" } }, { name: "running", jsName: "running", type: { kind: "bool" } }, ] } },
     { name: "RunStopReply", ordinal: 37, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "stopped", jsName: "stopped", type: { kind: "bool" } }, ] } },
+    { name: "RelayReady", ordinal: 38, shape: { kind: "struct", fields: [{ name: "version", jsName: "version", type: { kind: "u32" } }, ] } },
   ] },
   SessionDetailInfo: { kind: "struct", fields: [
     { name: "name", jsName: "name", type: { kind: "str" } },

@@ -499,6 +499,7 @@ pub fn run(args: RunArgs, config: &LoomConfig) -> i32 {
             return EXIT_LOOMTTY;
         }
     };
+    rpc::use_pool(config.run.pool);
     let hosts = config.remote.hosts.clone();
     let code = rt.block_on(run_async(args, hosts));
     // Do not wait for anything still running (a push after Ctrl+C).
@@ -723,6 +724,7 @@ fn emit(f: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> CmdResult<()> {
 
 /// `loomtty runs`. Returns the exit code; errors are printed here.
 pub fn runs(sub: RunsCommand, config: &LoomConfig) -> i32 {
+    rpc::use_pool(config.run.pool);
     match runs_inner(sub, &config.remote.hosts) {
         Ok(code) => code,
         Err(message) => {

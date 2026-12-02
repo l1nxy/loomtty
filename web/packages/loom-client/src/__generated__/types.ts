@@ -79,7 +79,9 @@ export type ClientMessage =
   | { tag: "RunQuery"; id: (string | null); limit: number }
   | { tag: "RunLogRead"; id: string; range: RunLogRange }
   | { tag: "RunStop"; id: string }
-  | { tag: "RunWait"; id: string };
+  | { tag: "RunWait"; id: string }
+  | { tag: "RelayOpen"; host: string; port: number; sshPort: number }
+  | { tag: "RelayClose" };
 
 export interface ColumnState {
   tiles: (TileState)[];
@@ -253,7 +255,8 @@ export type ServerMessage =
   | { tag: "RunFinished"; info: RunInfo; changedFiles: (string)[] }
   | { tag: "RunList"; runs: (RunInfo)[] }
   | { tag: "RunLogChunk"; id: string; offset: bigint; nextOffset: bigint; data: string; eof: boolean; running: boolean }
-  | { tag: "RunStopReply"; id: string; stopped: boolean };
+  | { tag: "RunStopReply"; id: string; stopped: boolean }
+  | { tag: "RelayReady"; version: number };
 
 export interface SessionDetailInfo {
   name: string;

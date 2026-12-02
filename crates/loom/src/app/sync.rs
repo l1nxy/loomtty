@@ -597,7 +597,8 @@ impl App {
                     | ServerEvent::Control(ServerMessage::RunFinished { .. })
                     | ServerEvent::Control(ServerMessage::RunList { .. })
                     | ServerEvent::Control(ServerMessage::RunLogChunk { .. })
-                    | ServerEvent::Control(ServerMessage::RunStopReply { .. }) => {
+                    | ServerEvent::Control(ServerMessage::RunStopReply { .. })
+                    | ServerEvent::Control(ServerMessage::RelayReady { .. }) => {
                         // Control-channel-only replies (sent to `__control__`
                         // clients in response to `loomtty msg …`). The GUI
                         // client should never receive these; if it does

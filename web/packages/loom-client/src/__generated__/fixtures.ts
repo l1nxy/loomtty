@@ -64,6 +64,8 @@ export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
   { name: "RunLogRead (bytes)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a5427974657392cd1000ce00010000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Bytes", offset: 4096n, maxBytes: 65536 } } },
   { name: "RunStop", hex: "81a752756e53746f7091ac6b3366396132623863316430", value: { tag: "RunStop", id: "k3f9a2b8c1d0" } },
   { name: "RunWait", hex: "81a752756e5761697491ac6b3366396132623863316430", value: { tag: "RunWait", id: "k3f9a2b8c1d0" } },
+  { name: "RelayOpen", hex: "81a952656c61794f70656e93b06d65406275696c642e6578616d706c65cd1ed216", value: { tag: "RelayOpen", host: "me@build.example", port: 7890, sshPort: 22 } },
+  { name: "RelayClose", hex: "aa52656c6179436c6f7365", value: { tag: "RelayClose" } },
 ];
 
 export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
@@ -146,4 +148,5 @@ export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [
             }] } },
   { name: "RunLogChunk", hex: "81ab52756e4c6f674368756e6b96ac6b3366396132623863316430cd0400cd040cac74657374206f6b20e29c930ac3c2", value: { tag: "RunLogChunk", id: "k3f9a2b8c1d0", offset: 1024n, nextOffset: 1036n, data: "test ok ✓\n", eof: true, running: false } },
   { name: "RunStopReply", hex: "81ac52756e53746f705265706c7992ac6b3366396132623863316430c2", value: { tag: "RunStopReply", id: "k3f9a2b8c1d0", stopped: false } },
+  { name: "RelayReady", hex: "81aa52656c6179526561647991ce00050000", value: { tag: "RelayReady", version: 327680 } },
 ];

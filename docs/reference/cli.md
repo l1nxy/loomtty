@@ -253,7 +253,8 @@ recent message comes last, and the messages of a thread are in arrival order.
 **Requirements.** Both ends run loomtty 0.3.0 or newer (an older server is
 reported as such). Cross-machine requests go through
 `ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh must log in without a
-prompt (keys or an agent).
+prompt (keys or an agent). They reuse the local server's pooled connections
+like `run` (see below).
 
 ## Running commands
 
@@ -417,6 +418,16 @@ reported as such). A remote host needs `[remote] enabled = true`; the
 connection goes through `ssh -W 127.0.0.1:<port>` with `BatchMode=yes`, so ssh
 must log in without a prompt. `--tree` also needs `git` on both machines and
 the host's repository reachable as `git push <host>:<repo>` over ssh.
+
+**Connection pool.** `run`, `runs` and `peer` reach a remote host through
+the `loomtty-server` on this machine when it runs and is 0.5.0 or newer: it
+keeps the ssh connection to each host open for 10 minutes after use (up to 8
+per host, one command at a time on each, checked with a ping before reuse)
+and passes the command's requests through unchanged, so the remote server may
+be older. Without a usable local server, or with `[run] pool = false`, the
+command opens its own ssh connection as before. A command interrupted before
+it is done does not give its connection back; the local server closes it.
+See [Running commands](/guide/run#connection-pool).
 
 ### `loomtty runs`
 

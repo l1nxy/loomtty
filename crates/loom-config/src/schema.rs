@@ -1241,8 +1241,9 @@ fn validate_run_repo(name: &str, repo: &RunRepoConfig) -> Result<(), String> {
 
 // ── Runs (`loomtty run`) ───────────────────────────────────────────
 
-/// Server-side `[run]`: where `loomtty run` panes open and how long their
-/// records are kept.
+/// `[run]`: where `loomtty run` panes open and how long their records are
+/// kept (server side), and whether remote hosts are reached through the
+/// connection pool (command line).
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(default)]
 pub struct RunConfig {
@@ -1253,6 +1254,12 @@ pub struct RunConfig {
     /// Days to keep finished runs' logs and records.
     #[garde(range(min = 1))]
     pub keep_days: u32,
+    /// Command line: reach remote hosts (`run`, `runs`, `peer`) through
+    /// the local server's connection pool, which keeps ssh connections
+    /// open between commands. Without a local server (0.5.0 or newer)
+    /// they connect directly, as they do when this is off.
+    #[garde(skip)]
+    pub pool: bool,
 }
 
 impl Default for RunConfig {
@@ -1260,6 +1267,7 @@ impl Default for RunConfig {
         RunConfig {
             session: loom_session::run::DEFAULT_RUN_SESSION.to_string(),
             keep_days: loom_session::run::DEFAULT_RUN_KEEP_DAYS,
+            pool: true,
         }
     }
 }

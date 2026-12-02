@@ -54,6 +54,16 @@ flushes it, and runs in the matching remote directory. stderr says so:
 - No line on stderr means no session matched: the command runs in the
   server's default directory unless you pass `--cwd`.
 
+## Repeated calls are cheap
+
+With a `loomtty-server` 0.5.0 running on this machine, `run`, `runs` and
+`peer` borrow its ssh connection to the host instead of opening their own:
+the first call to a host takes the usual few seconds, later ones within 10
+minutes take well under one. Nothing to do on your side; a call that cannot
+use it connects directly as before (errors then come from ssh). Ctrl+C on a
+call closes its pooled connection rather than reusing it. `[run] pool = false`
+turns this off.
+
 ## Passing the command
 
 - Everything after `--` is the argument list, passed **as is**. There is no

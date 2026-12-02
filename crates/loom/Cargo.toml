@@ -33,6 +33,7 @@ loom-render = { workspace = true }
 loom-gpu = { workspace = true }
 loom-protocol = { workspace = true }
 loom-kcp = { workspace = true }
+loom-ssh = { workspace = true }
 loom-session = { path = "../loom-session" }
 loom-layout = { path = "../loom-layout" }
 loom-anim = { path = "../loom-anim" }

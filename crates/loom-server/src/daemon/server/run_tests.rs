@@ -1319,10 +1319,55 @@ fn startup_marks_unfinished_runs_and_drops_expired_ones() {
             .unwrap();
     }
     fs::write(dir.join("not-a-run.json"), "{}").unwrap();
+    // An unfinished --pipe run: its stream sizes come from its files.
+    fake_run(&dir, "eeeeeeeeeeee", "", 1, "");
+    let mut piped = run_log::read_record(&run_log::record_path(&dir, "eeeeeeeeeeee"))
+        .unwrap()
+        .0;
+    piped.state = RunState::Running;
+    piped.reason = None;
+    piped.streams = Some(RunStreams::default());
+    run_log::write_record(&dir, &piped, &[]).unwrap();
+    fs::write(
+        run_pipe::stream_path(&dir, "eeeeeeeeeeee", RunStream::Stdout),
+        "abc",
+    )
+    .unwrap();
+    fs::write(
+        run_pipe::stream_path(&dir, "eeeeeeeeeeee", RunStream::Stderr),
+        "de",
+    )
+    .unwrap();
+    // An expired --pipe run's streams go with it.
+    let expired_streams = [
+        run_pipe::stream_path(&dir, "ffffffffffff", RunStream::Stdout),
+        run_pipe::stream_path(&dir, "ffffffffffff", RunStream::Stderr),
+    ];
+    for path in &expired_streams {
+        fs::write(path, "x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
 
     let mut runs = RunRegistry::new(dir.clone());
     runs.configure("jobs", 7);
     runs.startup_scan();
+    let (info, _) = run_log::read_record(&run_log::record_path(&dir, "eeeeeeeeeeee")).unwrap();
+    assert_eq!(info.reason, Some(RunEnd::ServerRestarted));
+    assert_eq!(
+        info.streams,
+        Some(RunStreams {
+            stdout_bytes: 3,
+            stderr_bytes: 2,
+        })
+    );
+    for path in &expired_streams {
+        assert!(!path.exists(), "{}", path.display());
+    }
     let (info, _) = run_log::read_record(&run_log::record_path(&dir, "cccccccccccc")).unwrap();
     assert_eq!(info.state, RunState::Finished);
     assert_eq!(info.reason, Some(RunEnd::ServerRestarted));
@@ -1973,6 +2018,37 @@ async fn a_pipe_run_times_out_and_stops_like_a_pane_run() {
     assert_eq!(stopped, Some(true));
     assert_eq!(finished.unwrap().reason, Some(RunEnd::Stopped));
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_finishes_active_pipe_runs() {
+    let h = Harness::new().await;
+    let mut rx = h.connect_current(1).await;
+    h.start(1, piped(print_then_wait(60)), true).await;
+    let id = expect_started(&mut rx).await;
+    let deadline = Instant::now() + REPLY_WAIT;
+    while h.query(1, &mut rx, &id).await[0]
+        .streams
+        .is_none_or(|s| s.stdout_bytes == 0)
+    {
+        assert!(Instant::now() < deadline, "no output");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let started = Instant::now();
+    h.state.lock().await.shutdown_runs();
+    // The tree is killed, not waited for.
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let (info, _) = expect_finished(&mut rx).await;
+    assert_eq!(info.reason, Some(RunEnd::ServerRestarted));
+    let out = fs::metadata(run_pipe::stream_path(&h.runs_dir(), &id, RunStream::Stdout))
+        .unwrap()
+        .len();
+    assert!(out > 0);
+    let streams = info.streams.unwrap();
+    assert_eq!(streams.stdout_bytes, out);
+    let (record, _) = run_log::read_record(&run_log::record_path(&h.runs_dir(), &id)).unwrap();
+    assert_eq!(record.state, RunState::Finished);
+    assert_eq!(record.streams, Some(streams));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

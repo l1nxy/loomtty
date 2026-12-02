@@ -34,6 +34,9 @@ use std::time::Duration;
 /// The name that means this machine in `--on` and in addresses.
 pub(crate) const LOCAL: &str = "local";
 
+/// Invalid command-line usage (clap's code).
+const EXIT_USAGE: i32 = 2;
+
 /// Deadline for connecting and for the server's first answer (like
 /// `peer`): covers ssh connect (10 s) and login on a slow link.
 const START_TIMEOUT_LOCAL: Duration = Duration::from_secs(15);
@@ -369,11 +372,36 @@ fn recovery_lines(address: &str) -> String {
     format!("  loomtty runs log {address}\n  loomtty runs stop {address}")
 }
 
-fn print_recovery(label: &str, address: &str, why: &str) {
-    eprintln!(
+fn print_recovery(pipe: bool, label: &str, address: &str, why: &str) {
+    let text = format!(
         "[{label}] {why}; the run goes on. To read or stop it:\n{}",
         recovery_lines(address)
     );
+    eprintln!("{}", own(pipe, &text));
+}
+
+/// loomtty's own text for stderr. With `--pipe` stderr is the program's,
+/// so each line of ours starts with `loomtty: `.
+fn own(pipe: bool, text: &str) -> String {
+    if !pipe {
+        return text.to_string();
+    }
+    text.lines()
+        .map(|l| {
+            if l.starts_with("loomtty: ") {
+                l.to_string()
+            } else {
+                format!("loomtty: {l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Print `error: message` (see [`own`]) and return loomtty's exit code.
+fn fail_run(pipe: bool, message: &str) -> i32 {
+    eprintln!("{}", own(pipe, &format!("error: {message}")));
+    EXIT_LOOMTTY
 }
 
 /// What Ctrl+C prints for a host in `slot`, if anything.
@@ -415,14 +443,15 @@ async fn run_host(
             };
         }
     }
+    let pipe = plan.spec.is_pipe();
     if let Some(sync) = &plan.sync {
-        match mutagen::sync_before_run(&label, sync, mutagen::flush).await {
-            Ok(lines) => lines.iter().for_each(|l| eprintln!("{l}")),
+        match mutagen::sync_before_run(&label, sync, pipe, mutagen::flush, mutagen::conflicts).await
+        {
+            Ok(lines) => lines.iter().for_each(|l| eprintln!("{}", own(pipe, l))),
             // Running on code that did not arrive is worse than not running.
             Err(message) => return HostOutcome::Failed { id: None, message },
         }
     }
-    let pipe = plan.spec.is_pipe();
     let proto = if pipe { &RUN_PIPE } else { &RUN };
     let mut conv = match Conversation::connect(&host.target, proto).await {
         Ok(c) => c,
@@ -478,10 +507,13 @@ async fn run_host(
             let address = host.address(&id);
             match &outcome {
                 HostOutcome::Failed { message, .. } => print_recovery(
+                    pipe,
                     &label,
                     &address,
                     &format!("lost the connection ({message})"),
                 ),
+                // With --pipe, `pipe_notes` says this.
+                _ if pipe => {}
                 // The run has ended: there is nothing to stop.
                 _ => eprintln!(
                     "[{label}] the run finished but its output could not be read. \
@@ -501,10 +533,7 @@ pub fn run(args: RunArgs, config: &LoomConfig) -> i32 {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("error: cannot start the I/O runtime: {e}");
-            return EXIT_LOOMTTY;
-        }
+        Err(e) => return fail_run(args.pipe, &format!("cannot start the I/O runtime: {e}")),
     };
     rpc::use_pool(config.run.pool);
     let hosts = config.remote.hosts.clone();
@@ -526,12 +555,16 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
         }
     });
 
+    let pipe = args.pipe;
+    let fail = move |message: &str| fail_run(pipe, message);
     let hosts = match resolve_hosts(&args.on, &saved) {
         Ok(h) => h,
         Err(e) => return fail(&e),
     };
-    if args.pipe && hosts.len() > 1 {
-        return fail("--pipe runs on one host at a time");
+    if pipe && hosts.len() > 1 {
+        // A usage error, like the --pipe conflicts clap reports.
+        eprintln!("{}", own(pipe, "error: --pipe runs on one host at a time"));
+        return EXIT_USAGE;
     }
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
@@ -541,7 +574,7 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
     if remote {
         let values = args.cwd.iter().chain(&args.argv).map(String::as_str);
         for note in pathconv::notes_from_env(values) {
-            eprintln!("{note}");
+            eprintln!("{}", own(pipe, &note));
         }
     }
     let sessions = if remote && !args.tree && !args.no_sync {
@@ -594,7 +627,7 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
                     let label = names[i].as_deref().unwrap_or(LOCAL);
                     let address = |id: &str| render::address(names[i].as_deref(), id);
                     if let Some(message) = interrupt_message(label, slot, address) {
-                        eprintln!("{message}");
+                        eprintln!("{}", own(pipe, &message));
                     }
                     *slot = Slot::Done;
                 }
@@ -954,6 +987,7 @@ fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool, plain: bool) -
                     match &outcome {
                         HostOutcome::Failed { .. } if never_waited => {}
                         HostOutcome::Failed { message, .. } => print_recovery(
+                            false,
                             label,
                             &address,
                             &format!("lost the connection ({message})"),
@@ -1438,6 +1472,25 @@ mod tests {
             recovery_lines("build:k3f9a2b8c1d0"),
             "  loomtty runs log build:k3f9a2b8c1d0\n  loomtty runs stop build:k3f9a2b8c1d0"
         );
+    }
+
+    #[test]
+    fn with_pipe_every_line_of_ours_starts_with_loomtty() {
+        let text = "[build] lost the connection (x); the run goes on. To read or stop it:\n\
+                    \x20 loomtty runs log build:k3\n  loomtty runs stop build:k3";
+        assert_eq!(own(false, text), text);
+        assert_eq!(
+            own(true, text),
+            "loomtty: [build] lost the connection (x); the run goes on. To read or stop it:\n\
+             loomtty:   loomtty runs log build:k3\n\
+             loomtty:   loomtty runs stop build:k3"
+        );
+        // Already prefixed lines (the Git Bash note) are left alone.
+        assert_eq!(
+            own(true, "loomtty: note: a\nb"),
+            "loomtty: note: a\nloomtty: b"
+        );
+        assert_eq!(own(true, "error: x"), "loomtty: error: x");
     }
 
     #[test]

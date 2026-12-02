@@ -203,7 +203,10 @@ pub(crate) fn find(
 ) -> Option<Sync> {
     // (root length, session, derived directory)
     let mut candidates: Vec<(usize, &Session, Option<String>)> = Vec::new();
-    for s in sessions.iter().filter(|s| is_absolute(&s.remote.path)) {
+    for s in sessions
+        .iter()
+        .filter(|s| is_absolute(&normalize(&s.remote.path)))
+    {
         let remote_root = normalize(&s.remote.path);
         match cwd_arg {
             Some(dir) => {
@@ -230,11 +233,16 @@ pub(crate) fn find(
 }
 
 /// What to print once the flush is done, or why the run must not start.
-/// `flush` is `mutagen sync flush` ([`flush`] outside tests).
+/// `flush` is `mutagen sync flush` ([`flush`] outside tests); `conflicts`
+/// counts the session's conflicts after it ([`conflicts`]; `None` = the
+/// count from before). With `pipe` the `synced` line is left out: stderr
+/// is the program's.
 pub(crate) async fn sync_before_run(
     label: &str,
     sync: &Sync,
+    pipe: bool,
     flush: impl AsyncFnOnce(&str) -> Result<(), String>,
+    conflicts: impl AsyncFnOnce(&str) -> Option<usize>,
 ) -> Result<Vec<String>, String> {
     let name = sync.session.label();
     if sync.session.paused {
@@ -248,14 +256,20 @@ pub(crate) async fn sync_before_run(
             "mutagen sync flush {name} failed: {e} (pass --no-sync to run without syncing)"
         ));
     }
-    let mut lines = vec![match &sync.derived_cwd {
-        Some(dir) => format!("[{label}] mutagen {name} synced; running in {dir}"),
-        None => format!("[{label}] mutagen {name} synced"),
-    }];
-    if sync.session.conflicts > 0 {
+    let mut lines = Vec::new();
+    if !pipe {
+        lines.push(match &sync.derived_cwd {
+            Some(dir) => format!("[{label}] mutagen {name} synced; running in {dir}"),
+            None => format!("[{label}] mutagen {name} synced"),
+        });
+    }
+    // The flush cycle may have found conflicts, or resolved them.
+    let count = conflicts(&sync.session.identifier)
+        .await
+        .unwrap_or(sync.session.conflicts);
+    if count > 0 {
         lines.push(format!(
-            "[{label}] warning: mutagen {name} has {} conflict(s) (mutagen sync list {name})",
-            sync.session.conflicts
+            "[{label}] warning: mutagen {name} has {count} conflict(s) (mutagen sync list {name})"
         ));
     }
     Ok(lines)
@@ -286,6 +300,24 @@ pub(crate) async fn list() -> Vec<Session> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The conflicts of session `identifier` now, or `None` when Mutagen
+/// does not say.
+pub(crate) async fn conflicts(identifier: &str) -> Option<usize> {
+    let mut cmd = tokio_command("mutagen");
+    cmd.args(["sync", "list", "--template", "{{json .}}", identifier]);
+    let out = tokio::time::timeout(LIST_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_sessions(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .find(|s| s.identifier == identifier)
+        .map(|s| s.conflicts)
 }
 
 /// `mutagen sync flush <identifier>`: one full sync cycle.
@@ -432,6 +464,19 @@ mod tests {
             at("C:\\Users\\me\\dev\\x\\crates\\loom").as_deref(),
             Some("D:/work/x/crates/loom")
         );
+        // A remote root written with backslashes.
+        let back = [session(
+            "x",
+            "C:\\Users\\me\\dev\\x",
+            "workpc",
+            "D:\\work\\x\\",
+        )];
+        assert_eq!(
+            find(&back, &t, "C:\\Users\\me\\dev\\x\\a", None, &mut no_resolve)
+                .and_then(|s| s.derived_cwd)
+                .as_deref(),
+            Some("D:/work/x/a")
+        );
         // The root itself, a trailing separator, another drive-letter case.
         assert_eq!(at("C:\\Users\\me\\dev\\x").as_deref(), Some("D:/work/x"));
         assert_eq!(at("c:/users/me/dev/x/").as_deref(), Some("D:/work/x"));
@@ -488,7 +533,7 @@ mod tests {
     fn an_explicit_cwd_matches_the_remote_root() {
         let sessions = [
             session("x", "C:\\dev\\x", "workpc", "D:/work/x"),
-            session("y", "C:\\dev\\y", "workpc", "D:/work/x/y"),
+            session("y", "C:\\dev\\y", "workpc", "D:\\work\\x\\y"),
         ];
         let t = target("workpc", "me@pc.example");
         let found = |dir: &str| {
@@ -580,38 +625,108 @@ mod tests {
             derived_cwd: Some("D:/work/a/crates".into()),
         };
         let mut flushed = Vec::new();
-        let lines = sync_before_run("workpc", &sync, async |id: &str| {
-            flushed.push(id.to_string());
-            Ok(())
-        })
+        let mut counted = Vec::new();
+        let lines = sync_before_run(
+            "workpc",
+            &sync,
+            false,
+            async |id: &str| {
+                flushed.push(id.to_string());
+                Ok(())
+            },
+            async |id: &str| {
+                counted.push(id.to_string());
+                Some(0)
+            },
+        )
         .await
         .unwrap();
         assert_eq!(flushed, ["sync_loomtty-run2"]);
+        assert_eq!(counted, ["sync_loomtty-run2"]);
         assert_eq!(
             lines,
             ["[workpc] mutagen loomtty-run2 synced; running in D:/work/a/crates"]
         );
 
+        // The count after the flush decides, not the one from before.
         sync.derived_cwd = None;
-        sync.session.conflicts = 3;
-        let lines = sync_before_run("workpc", &sync, async |_: &str| Ok(()))
-            .await
-            .unwrap();
+        let lines = sync_before_run(
+            "workpc",
+            &sync,
+            false,
+            async |_: &str| Ok(()),
+            async |_: &str| Some(3),
+        )
+        .await
+        .unwrap();
         assert_eq!(lines[0], "[workpc] mutagen loomtty-run2 synced");
         assert!(lines[1].contains("has 3 conflict(s)"), "{}", lines[1]);
+        sync.session.conflicts = 2;
+        let lines = sync_before_run(
+            "workpc",
+            &sync,
+            false,
+            async |_: &str| Ok(()),
+            async |_: &str| Some(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lines, ["[workpc] mutagen loomtty-run2 synced"]);
+        // No count after the flush: the one from before.
+        let lines = sync_before_run(
+            "workpc",
+            &sync,
+            false,
+            async |_: &str| Ok(()),
+            async |_: &str| None,
+        )
+        .await
+        .unwrap();
+        assert!(lines[1].contains("has 2 conflict(s)"), "{}", lines[1]);
 
-        let err = sync_before_run("workpc", &sync, async |_: &str| {
-            Err("unable to connect to beta".to_string())
-        })
+        // --pipe: no `synced` line; a warning is still given.
+        let lines = sync_before_run(
+            "workpc",
+            &sync,
+            true,
+            async |_: &str| Ok(()),
+            async |_: &str| Some(0),
+        )
+        .await
+        .unwrap();
+        assert!(lines.is_empty(), "{lines:?}");
+        let lines = sync_before_run(
+            "workpc",
+            &sync,
+            true,
+            async |_: &str| Ok(()),
+            async |_: &str| Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("has 1 conflict(s)"), "{}", lines[0]);
+
+        let err = sync_before_run(
+            "workpc",
+            &sync,
+            false,
+            async |_: &str| Err("unable to connect to beta".to_string()),
+            async |_: &str| -> Option<usize> { panic!("not counted after a failed flush") },
+        )
         .await
         .unwrap_err();
         assert!(err.contains("unable to connect to beta"), "{err}");
         assert!(err.contains("--no-sync"), "{err}");
 
         sync.session.paused = true;
-        let err = sync_before_run("workpc", &sync, async |_: &str| -> Result<(), String> {
-            panic!("a paused session is not flushed")
-        })
+        let err = sync_before_run(
+            "workpc",
+            &sync,
+            false,
+            async |_: &str| -> Result<(), String> { panic!("a paused session is not flushed") },
+            async |_: &str| -> Option<usize> { panic!("not counted") },
+        )
         .await
         .unwrap_err();
         assert!(err.contains("is paused"), "{err}");

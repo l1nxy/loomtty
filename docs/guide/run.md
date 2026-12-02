@@ -40,6 +40,17 @@ loomtty run --on build,mac --tree -- cargo test -p mycrate
   ```
 
   `loomtty runs ls build` lists the recent runs on a machine.
+- **Waiting later.** `loomtty runs wait build:k3f9a2b8c1d0` waits for a run
+  that is already going (one started with `--no-wait`, or one whose wait was
+  cut off) and prints the same block and exit status `run` would have. A run
+  that has already ended is answered at once. Ctrl+C again only stops the
+  waiting.
+
+  ```bash
+  addr=$(loomtty run --on build --no-wait -- cargo build --release)
+  # ... other work ...
+  loomtty runs wait "$addr"
+  ```
 - **The exit status is the command's.** With several hosts it is `0` if all
   succeeded, else the first failure in `--on` order. loomtty's own failures
   have fixed codes: `124` timed out (`--timeout`), `125` loomtty could not do
@@ -162,7 +173,8 @@ sync sessions (`mutagen sync list`):
 
 ## Requirements
 
-- loomtty 0.4.0 or newer on both ends.
+- loomtty 0.4.0 or newer on both ends; `runs wait` needs 0.5.0 on the host
+  that runs the command.
 - On each remote host, `[remote] enabled = true` and a running
   `loomtty-server`, reachable over ssh without a password prompt (keys or an
   agent), as for [remote attach](/guide/remote-attach).

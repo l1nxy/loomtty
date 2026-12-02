@@ -1,5 +1,5 @@
-//! `loomtty run`: `RunStart` / `RunQuery` / `RunLogRead` / `RunStop` from
-//! control clients, and the life of every run.
+//! `loomtty run`: `RunStart` / `RunQuery` / `RunLogRead` / `RunStop` /
+//! `RunWait` from control clients, and the life of every run.
 //!
 //! A run goes `Preparing` (`--tree` only) → `Running` → `Draining` →
 //! `Finishing` (`--tree` only) → `Finished`.
@@ -94,7 +94,8 @@ pub(crate) struct RunRegistry {
 struct ActiveRun {
     info: RunInfo,
     started: Instant,
-    /// Connections waiting for `RunFinished` (`RunStart { wait: true }`).
+    /// Connections waiting for `RunFinished` (`RunStart { wait: true }`,
+    /// `RunWait`).
     waiters: Vec<u64>,
     /// The pane, once opened.
     pane: Option<PaneSlot>,
@@ -167,8 +168,8 @@ impl RunRegistry {
             .any(|run| run.pane.is_some() && !run.finishing)
     }
 
-    /// Drop the `RunStart { wait }` registrations of a client that went
-    /// away. Its runs go on; their results stay readable.
+    /// Drop the `RunStart { wait }` / `RunWait` registrations of a client
+    /// that went away. Its runs go on; their results stay readable.
     pub(crate) fn release_waits(&mut self, client_id: u64) {
         for run in self.active.values_mut() {
             run.waiters.retain(|&w| w != client_id);
@@ -401,6 +402,11 @@ impl Server {
             ClientMessage::RunStop { id } => self
                 .run_stop(&id)
                 .map(|reply| responses.push(ServerResponse::SendToClient(client_id, reply))),
+            ClientMessage::RunWait { id } => self.run_wait(&id, client_id).map(|reply| {
+                if let Some(reply) = reply {
+                    responses.push(ServerResponse::SendToClient(client_id, reply));
+                }
+            }),
             _ => Ok(()),
         };
         if let Err(message) = result {
@@ -975,6 +981,23 @@ impl Server {
             id: id.to_string(),
             stopped,
         })
+    }
+
+    /// `RunWait`: a run still going gets `client_id` as one more waiter
+    /// (answered by [`complete_run`](Self::complete_run)); a finished
+    /// run's `RunFinished` comes from its record right away.
+    fn run_wait(&mut self, id: &str, client_id: u64) -> Result<Option<ServerMessage>, String> {
+        validate_run_id(id)?;
+        if let Some(run) = self.runs.active.get_mut(id) {
+            if !run.waiters.contains(&client_id) {
+                run.waiters.push(client_id);
+            }
+            return Ok(None);
+        }
+        match run_log::read_record(&run_log::record_path(&self.runs.dir, id)) {
+            Some((info, changed)) => Ok(Some(finished_reply(info, changed))),
+            None => Err(format!("no run {id}")),
+        }
     }
 
     // ── Run panes ───────────────────────────────────────────────────

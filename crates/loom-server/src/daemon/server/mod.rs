@@ -634,7 +634,8 @@ impl Server {
             ClientMessage::RunStart { .. }
             | ClientMessage::RunQuery { .. }
             | ClientMessage::RunLogRead { .. }
-            | ClientMessage::RunStop { .. } => {
+            | ClientMessage::RunStop { .. }
+            | ClientMessage::RunWait { .. } => {
                 self.handle_run(msg, client_id, &mut responses);
             }
 

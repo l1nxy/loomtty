@@ -786,6 +786,70 @@ async fn a_waiter_leaving_does_not_stop_the_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_wait_answers_when_the_run_ends_or_at_once() {
+    let h = Harness::new().await;
+    let mut rx1 = h.connect(1).await;
+    let mut rx2 = h.connect(2).await;
+    h.start(1, spec(print_then_wait(2)), false).await;
+    let id = expect_started(&mut rx1).await;
+    // Asking twice still answers once.
+    for _ in 0..2 {
+        h.request(2, ClientMessage::RunWait { id: id.clone() })
+            .await;
+    }
+    assert_eq!(h.state.lock().await.runs.active[&id].waiters, [2]);
+    let (info, _) = expect_finished(&mut rx2).await;
+    assert_eq!(info.id, id);
+    assert_eq!(info.reason, Some(RunEnd::Exited));
+    assert_eq!(info.state, RunState::Finished);
+    assert!(drain(&mut rx2).is_empty(), "answered once");
+    assert!(drain(&mut rx1).is_empty(), "the starter did not wait");
+    // An ended run is answered at once, from its record.
+    h.request(2, ClientMessage::RunWait { id: id.clone() })
+        .await;
+    let (again, changed) = expect_finished(&mut rx2).await;
+    assert_eq!(again, info);
+    assert!(changed.is_empty());
+    // The same connection reads the log afterwards.
+    assert!(h.tail(2, &mut rx2, &id).await.contains("first"));
+
+    h.request(
+        2,
+        ClientMessage::RunWait {
+            id: "zzzzzzzzzzzz".into(),
+        },
+    )
+    .await;
+    assert!(expect_error(recv(&mut rx2).await).contains("no run zzzzzzzzzzzz"));
+    h.request(
+        2,
+        ClientMessage::RunWait {
+            id: "../../etc/pa".into(),
+        },
+    )
+    .await;
+    assert!(expect_error(recv(&mut rx2).await).contains("invalid run id"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_wait_client_leaving_drops_only_its_wait() {
+    let h = Harness::new().await;
+    let mut rx1 = h.connect(1).await;
+    let _rx2 = h.connect(2).await;
+    let mut rx3 = h.connect(3).await;
+    h.start(1, spec(print_then_wait(2)), false).await;
+    let id = expect_started(&mut rx1).await;
+    for cid in [2, 3] {
+        h.request(cid, ClientMessage::RunWait { id: id.clone() })
+            .await;
+    }
+    h.state.lock().await.remove_client(2);
+    assert_eq!(h.state.lock().await.runs.active[&id].waiters, [3]);
+    let (info, _) = expect_finished(&mut rx3).await;
+    assert_eq!(info.reason, Some(RunEnd::Exited));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tail_while_running_includes_the_screen() {
     let h = Harness::new().await;
     let mut rx = h.connect(1).await;

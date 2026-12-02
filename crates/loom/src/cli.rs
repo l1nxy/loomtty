@@ -413,6 +413,24 @@ pub enum RunsCommand {
         #[arg(value_name = "[HOST:]ID")]
         address: String,
     },
+    /// Wait for a run to end and print its result as `loomtty run` does
+    ///
+    /// Exit status as for `loomtty run`: the command's own code, 124 timed
+    /// out, 125 loomtty-side failure, 126 the program could not start.
+    Wait {
+        /// The run: `ID` (this machine) or `HOST:ID`
+        #[arg(value_name = "[HOST:]ID")]
+        address: String,
+        /// Lines of output to print (default 200)
+        #[arg(long, value_name = "LINES", conflicts_with = "all")]
+        tail: Option<u32>,
+        /// Print the whole output
+        #[arg(long)]
+        all: bool,
+        /// Print a JSON array with one object, as `loomtty run --json`
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_tree_name(s: &str) -> Result<String, String> {
@@ -1187,7 +1205,20 @@ mod tests {
                 address: "mac:k3f9a2b8c1d0".into()
             }
         );
+        assert_eq!(
+            parse_runs(&["wait", "mac:k3f9a2b8c1d0", "--tail", "50", "--json"]),
+            RunsCommand::Wait {
+                address: "mac:k3f9a2b8c1d0".into(),
+                tail: Some(50),
+                all: false,
+                json: true
+            }
+        );
         use clap::error::ErrorKind;
+        assert_eq!(
+            run_parse_error(&["runs", "wait", "x", "--tail", "1", "--all"]),
+            ErrorKind::ArgumentConflict
+        );
         assert_eq!(
             run_parse_error(&["runs", "ls", "-n", "0"]),
             ErrorKind::ValueValidation

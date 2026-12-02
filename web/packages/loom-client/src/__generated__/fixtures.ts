@@ -16,7 +16,7 @@ export interface Fixture<T> { name: string; hex: string; value: T; }
 export const WIRE_PROTOCOL_VERSION = 1;
 export const SERVER_HELLO_LEN = 8;
 /** Packed semver (major<<24 | minor<<16 | patch) of loom-protocol at codegen time. */
-export const LOOM_PKG_VERSION = 0x00040000;
+export const LOOM_PKG_VERSION = 0x00050000;
 
 export interface HelloFixture {
   name: string;
@@ -31,9 +31,9 @@ export interface HelloFixture {
 }
 
 export const HELLO_FIXTURES: HelloFixture[] = [
-  { name: "main", hex: "4c4f4f4d000004000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
-  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000400014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
-  { name: "fresh-fox-12", hex: "4c4f4f4d00000400010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
+  { name: "main", hex: "4c4f4f4d000005000104006d61696e00050000d00200000000184100009041", hello: { sessionName: "main", width: 1280, height: 720, cellWidth: 9.5, cellHeight: 18.0 } },
+  { name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", hex: "4c4f4f4d00000500014000616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612003000058020000000020410000a041", hello: { sessionName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", width: 800, height: 600, cellWidth: 10.0, cellHeight: 20.0 } },
+  { name: "fresh-fox-12", hex: "4c4f4f4d00000500010c0066726573682d666f782d313280070000380400000000004100008041", hello: { sessionName: "fresh-fox-12", width: 1920, height: 1080, cellWidth: 8.0, cellHeight: 16.0 } },
 ];
 
 export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
@@ -63,6 +63,7 @@ export const CLIENT_FIXTURES: Fixture<ClientMessage>[] = [
   { name: "RunLogRead (tail)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a45461696c92ccc8ce00080000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Tail", lines: 200, maxBytes: 524288 } } },
   { name: "RunLogRead (bytes)", hex: "81aa52756e4c6f675265616492ac6b336639613262386331643081a5427974657392cd1000ce00010000", value: { tag: "RunLogRead", id: "k3f9a2b8c1d0", range: { tag: "Bytes", offset: 4096n, maxBytes: 65536 } } },
   { name: "RunStop", hex: "81a752756e53746f7091ac6b3366396132623863316430", value: { tag: "RunStop", id: "k3f9a2b8c1d0" } },
+  { name: "RunWait", hex: "81a752756e5761697491ac6b3366396132623863316430", value: { tag: "RunWait", id: "k3f9a2b8c1d0" } },
 ];
 
 export const SERVER_FIXTURES: Fixture<ServerMessage>[] = [

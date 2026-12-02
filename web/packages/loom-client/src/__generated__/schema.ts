@@ -120,6 +120,7 @@ export const REGISTRY: Record<string, ContainerSpec> = {
     { name: "RunQuery", ordinal: 54, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "option", of: { kind: "str" } } }, { name: "limit", jsName: "limit", type: { kind: "u32" } }, ] } },
     { name: "RunLogRead", ordinal: 55, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, { name: "range", jsName: "range", type: { kind: "ref", name: "RunLogRange" } }, ] } },
     { name: "RunStop", ordinal: 56, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, ] } },
+    { name: "RunWait", ordinal: 57, shape: { kind: "struct", fields: [{ name: "id", jsName: "id", type: { kind: "str" } }, ] } },
   ] },
   ColumnState: { kind: "struct", fields: [
     { name: "tiles", jsName: "tiles", type: { kind: "seq", of: { kind: "ref", name: "TileState" } } },

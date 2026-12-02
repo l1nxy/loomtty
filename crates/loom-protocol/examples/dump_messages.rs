@@ -622,6 +622,13 @@ fn client_fixtures() -> Vec<(&'static str, String, String)> {
             },
             r#"{ tag: "RunStop", id: "k3f9a2b8c1d0" }"#,
         ),
+        (
+            "RunWait",
+            ClientMessage::RunWait {
+                id: "k3f9a2b8c1d0".into(),
+            },
+            r#"{ tag: "RunWait", id: "k3f9a2b8c1d0" }"#,
+        ),
     ];
 
     cases

@@ -1002,6 +1002,13 @@ fn min_run_version_is_0_4_0_and_this_build_meets_it() {
     );
 }
 
+#[test]
+fn version_0_5_0_is_after_the_run_version_and_this_build_meets_it() {
+    assert_eq!(VERSION_0_5_0, pack_version(0, 5, 0));
+    const { assert!(MIN_RUN_VERSION < VERSION_0_5_0) };
+    assert!(parse_pkg_version() >= VERSION_0_5_0);
+}
+
 /// `SessionInfo` as encoded (and decoded) before the `ephemeral` field was
 /// appended, as by a 0.3 peer.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1663,6 +1670,9 @@ async fn frame_roundtrip_client_message_variants() {
             },
         },
         ClientMessage::RunStop {
+            id: "k3f9a2b8c1d0".to_string(),
+        },
+        ClientMessage::RunWait {
             id: "k3f9a2b8c1d0".to_string(),
         },
     ];

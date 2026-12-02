@@ -20,6 +20,10 @@ pub const MIN_PEER_VERSION: u32 = pack_version(0, 3, 0);
 /// Oldest server package version that understands the `Run*` messages.
 pub const MIN_RUN_VERSION: u32 = pack_version(0, 4, 0);
 
+/// 0.5.0: the oldest server package version that understands
+/// `RunWait`, pipe-mode runs and the relay messages.
+pub const VERSION_0_5_0: u32 = pack_version(0, 5, 0);
+
 pub(super) fn parse_pkg_version() -> u32 {
     let v = env!("CARGO_PKG_VERSION");
     let parts: Vec<&str> = v.split('.').collect();

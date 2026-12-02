@@ -616,6 +616,13 @@ pub enum ClientMessage {
     RunStop {
         id: String,
     },
+    /// `loomtty runs wait`: answered with [`ServerMessage::RunFinished`]
+    /// when the run ends, or at once if it has ended already; an unknown
+    /// run gets [`ServerMessage::Error`]. Needs a server of at least
+    /// `VERSION_0_5_0`.
+    RunWait {
+        id: String,
+    },
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).

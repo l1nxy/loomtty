@@ -15,7 +15,7 @@ mod render;
 mod tree;
 
 use crate::cli::{RunArgs, RunsCommand};
-use crate::rpc::{self, Conversation, RUN, SshTarget, Target};
+use crate::rpc::{self, Conversation, ExchangeError, RUN, RUN_WAIT, SshTarget, Target};
 use conv::OutputMode;
 use loom_config::config::LoomConfig;
 use loom_config::schema::{RemoteHostConfig, RunRepoConfig};
@@ -26,6 +26,7 @@ use render::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -799,7 +800,124 @@ fn runs_inner(sub: RunsCommand, saved: &[RemoteHostConfig]) -> CmdResult<i32> {
                 other => Err(format!("unexpected reply from the server: {other:?}")),
             }
         }
+        RunsCommand::Wait {
+            address,
+            tail,
+            all,
+            json,
+        } => {
+            // Exit codes as for `run`: its own failures are 125.
+            let (host, id) = match resolve_address(&address, saved) {
+                Ok(found) => found,
+                Err(e) => return Ok(fail(&e)),
+            };
+            let mode = if all {
+                OutputMode::All
+            } else {
+                OutputMode::Tail(tail.unwrap_or(RUN_DEFAULT_TAIL_LINES))
+            };
+            runs_wait(&host, &id, mode, json)
+        }
     }
+}
+
+/// `runs wait`: wait for `RunFinished` on one connection, read the output
+/// and print it, with the exit code, as `run` would have. Ctrl+C only
+/// disconnects.
+fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool) -> CmdResult<i32> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the I/O runtime: {e}"))?;
+    let label = host.label();
+    let address = host.address(id);
+    let reading = Arc::new(AtomicBool::new(false));
+    let outcome = rt.block_on(async {
+        let wait = async {
+            let mut conv = match Conversation::connect(&host.target, &RUN_WAIT).await {
+                Ok(c) => c,
+                Err(message) => {
+                    return HostOutcome::Failed {
+                        id: Some(id.to_string()),
+                        message,
+                    };
+                }
+            };
+            let finished = reading.clone();
+            let driven = conv::wait_run(
+                &mut conv,
+                id,
+                mode,
+                Some(start_timeout(&host.target)),
+                move |_| finished.store(true, Ordering::Relaxed),
+            )
+            .await;
+            match driven.error {
+                None => {
+                    conv.close().await;
+                    driven.outcome
+                }
+                Some(_) => {
+                    let mut driven = driven;
+                    let e = driven.error.take().expect("checked");
+                    // Not reached, or refused as too old: there is nothing
+                    // to pick up again.
+                    let never_waited = matches!(
+                        e,
+                        ExchangeError::Handshake(_)
+                            | ExchangeError::TooOld(_)
+                            | ExchangeError::TimedOut(_)
+                    );
+                    let message = conv.fail(e).await;
+                    let outcome = driven.with_error(message);
+                    match &outcome {
+                        HostOutcome::Failed { .. } if never_waited => {}
+                        HostOutcome::Failed { message, .. } => print_recovery(
+                            label,
+                            &address,
+                            &format!("lost the connection ({message})"),
+                        ),
+                        _ => eprintln!(
+                            "[{label}] the run finished but its output could not be read. \
+                             To read it:\n  loomtty runs log {address}"
+                        ),
+                    }
+                    outcome
+                }
+            }
+        };
+        tokio::select! {
+            outcome = wait => Some(outcome),
+            () = async {
+                if !interrupt_signal().await {
+                    std::future::pending::<()>().await;
+                }
+            } => None,
+        }
+    });
+    let Some(outcome) = outcome else {
+        let slot = if reading.load(Ordering::Relaxed) {
+            Slot::Reading(id.to_string())
+        } else {
+            Slot::Started(id.to_string())
+        };
+        if let Some(message) = interrupt_message(label, &slot, |id: &str| host.address(id)) {
+            eprintln!("{message}");
+        }
+        eprintln!("loomtty: interrupted");
+        return Ok(EXIT_LOOMTTY);
+    };
+    let name = host.name.as_deref();
+    if json {
+        let array = [render::host_json(name, &outcome)];
+        emit(|out| {
+            serde_json::to_writer_pretty(&mut *out, &array)?;
+            out.write_all(b"\n")
+        })?;
+    } else {
+        emit(|out| render::write_block(out, name, &outcome))?;
+    }
+    Ok(render::outcome_exit_code(&outcome))
 }
 
 /// `runs log`: the tail in one request, or the whole log in chunks

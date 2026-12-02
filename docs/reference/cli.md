@@ -424,6 +424,7 @@ the host's repository reachable as `git push <host>:<repo>` over ssh.
 loomtty runs ls [HOST] [-n 20] [--json]
 loomtty runs log [HOST:]ID [--tail LINES | --all]
 loomtty runs stop [HOST:]ID
+loomtty runs wait [HOST:]ID [--tail LINES | --all] [--json]
 ```
 
 | Subcommand | Description |
@@ -431,10 +432,11 @@ loomtty runs stop [HOST:]ID
 | `ls` | The newest runs on this machine or on `HOST`: `ID`, `RESULT`, `STARTED`, `TIME`, `LINES` and `COMMAND`. `--json` prints `{"host", "runs"}`, each run with `id`, `state`, `reason`, `exit_code`, `command`, `cwd`, `session`, `started_ms`, `duration_ms`, `output_bytes`, `output_lines`, `truncated` and `message`. |
 | `log` | Print a run's output: the last 200 lines by default, `--tail N` lines, or `--all`. Works while the run is still going (what it has written so far). |
 | `stop` | Stop a run and its whole process tree. Prints `stopped HOST:ID`; exits `3` (printing `... had already ended`) when the run was no longer running. |
+| `wait` | Wait until a run ends (at once if it has ended) and print its result exactly as `loomtty run` would have: the block (or with `--json` an array with one object), the last 200 lines by default, and the same exit status (the command's code, `124`, `125`, `126`). Ctrl+C only stops the waiting and prints the `runs log` / `runs stop` lines. Needs loomtty 0.5.0 on that host; an older server is reported as such (`125`). |
 
 `HOST` is a `[[remote.hosts]]` name or `local`; a bare `ID` is a run on this
 machine. `runs` exits with `0` on success, `1` on error, `2` on invalid usage
-(and `3` from `stop` as above).
+(and `3` from `stop` as above); `runs wait` uses the exit codes of `run`.
 
 ## The server daemon
 

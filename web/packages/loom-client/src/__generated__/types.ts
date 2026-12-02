@@ -78,7 +78,8 @@ export type ClientMessage =
   | { tag: "RunStart"; spec: RunSpec; wait: boolean }
   | { tag: "RunQuery"; id: (string | null); limit: number }
   | { tag: "RunLogRead"; id: string; range: RunLogRange }
-  | { tag: "RunStop"; id: string };
+  | { tag: "RunStop"; id: string }
+  | { tag: "RunWait"; id: string };
 
 export interface ColumnState {
   tiles: (TileState)[];

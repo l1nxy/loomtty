@@ -1,6 +1,7 @@
 //! One host's `loomtty run` conversation: `RunStart`, then `RunStarted`
 //! and (unless `--no-wait`) `RunFinished`, then the output with
-//! `RunLogRead` on the same connection.
+//! `RunLogRead` on the same connection. `loomtty runs wait` is the same
+//! from `RunFinished` on, after a `RunWait`.
 
 use super::render::{Finished, HostOutcome, Output};
 use crate::rpc::{Conversation, ExchangeError, within};
@@ -69,7 +70,7 @@ pub(crate) async fn drive(
     wait: bool,
     mode: OutputMode,
     start_deadline: Option<Duration>,
-    mut on_started: impl FnMut(&str),
+    on_started: impl FnMut(&str),
     on_finished: impl FnOnce(&str),
 ) -> Driven {
     let start = ClientMessage::RunStart { spec, wait };
@@ -79,7 +80,7 @@ pub(crate) async fn drive(
         conv.recv().await
     })
     .await;
-    let mut reply = match first {
+    let reply = match first {
         Ok(reply) => reply,
         Err(e) => {
             return Driven {
@@ -91,7 +92,77 @@ pub(crate) async fn drive(
             };
         }
     };
-    let mut id: Option<String> = None;
+    follow(
+        conv,
+        None,
+        reply,
+        wait,
+        mode,
+        start_deadline,
+        on_started,
+        on_finished,
+    )
+    .await
+}
+
+/// `runs wait`: send `RunWait` for `id` and follow the run like
+/// [`drive`] from `RunFinished` on. `deadline` bounds the handshake, the
+/// request and each log read; the wait for the end has no limit.
+pub(crate) async fn wait_run(
+    conv: &mut Conversation,
+    id: &str,
+    mode: OutputMode,
+    deadline: Option<Duration>,
+    on_finished: impl FnOnce(&str),
+) -> Driven {
+    let request = ClientMessage::RunWait { id: id.to_string() };
+    let sent = within(deadline, async {
+        conv.handshake().await?;
+        conv.send(&request).await
+    })
+    .await;
+    let reply = match sent {
+        Ok(()) => conv.recv().await,
+        Err(e) => Err(e),
+    };
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(e) => {
+            return Driven {
+                outcome: HostOutcome::Failed {
+                    id: Some(id.to_string()),
+                    message: String::new(),
+                },
+                error: Some(e),
+            };
+        }
+    };
+    follow(
+        conv,
+        Some(id.to_string()),
+        reply,
+        true,
+        mode,
+        deadline,
+        |_| {},
+        on_finished,
+    )
+    .await
+}
+
+/// From the first reply on: `RunStarted` (only while `id` is unknown),
+/// `RunFinished`, then the output.
+#[allow(clippy::too_many_arguments)]
+async fn follow(
+    conv: &mut Conversation,
+    mut id: Option<String>,
+    mut reply: ServerMessage,
+    wait: bool,
+    mode: OutputMode,
+    reply_limit: Option<Duration>,
+    mut on_started: impl FnMut(&str),
+    on_finished: impl FnOnce(&str),
+) -> Driven {
     let (info, changed_files) = loop {
         match reply {
             ServerMessage::RunStarted { id: started } if id.is_none() => {
@@ -149,7 +220,7 @@ pub(crate) async fn drive(
         return Driven::done(HostOutcome::Finished(Box::new(finished)));
     }
     on_finished(&finished.info.id);
-    match read_log(conv, &finished.info.id, mode, start_deadline).await {
+    match read_log(conv, &finished.info.id, mode, reply_limit).await {
         Ok(Ok(output)) => finished.output = Some(output),
         Ok(Err(message)) => finished.output_error = Some(message),
         Err(e) => {
@@ -245,7 +316,7 @@ pub(crate) async fn read_log_with(
 pub(crate) mod tests {
     use super::*;
     use crate::rpc::tests::{current_version, write_server_hello};
-    use crate::rpc::{RUN, Target, describe_local_error};
+    use crate::rpc::{RUN, RUN_WAIT, Target, describe_local_error};
     use loom_protocol::codec::{self, Frame};
     use loom_protocol::message::{RunEnd, RunInfo};
     use tokio::io::AsyncWriteExt;
@@ -267,6 +338,16 @@ pub(crate) mod tests {
     /// that follows `steps`. Returns the client's result and the requests
     /// the server read.
     pub(crate) async fn with_fake_server<T>(
+        version: u32,
+        steps: Vec<Step>,
+        client: impl AsyncFnOnce(&mut Conversation) -> T,
+    ) -> (T, Vec<ClientMessage>) {
+        with_fake_server_for(&RUN, version, steps, client).await
+    }
+
+    /// [`with_fake_server`] for the protocol `proto`.
+    async fn with_fake_server_for<T>(
+        proto: &'static crate::rpc::Protocol,
         version: u32,
         steps: Vec<Step>,
         client: impl AsyncFnOnce(&mut Conversation) -> T,
@@ -297,7 +378,7 @@ pub(crate) mod tests {
             seen
         });
         let (cr, cw) = tokio::io::split(c);
-        let mut conv = Conversation::over(Box::new(cr), Box::new(cw), &RUN, Target::Local, None);
+        let mut conv = Conversation::over(Box::new(cr), Box::new(cw), proto, Target::Local, None);
         let result = client(&mut conv).await;
         conv.close().await;
         (result, server.await.unwrap())
@@ -609,5 +690,81 @@ pub(crate) mod tests {
             driven.outcome,
             HostOutcome::Failed { id: None, .. }
         ));
+    }
+
+    async fn wait_fake(version: u32, steps: Vec<Step>) -> (Driven, Vec<ClientMessage>) {
+        with_fake_server_for(&RUN_WAIT, version, steps, async |conv| {
+            wait_run(
+                conv,
+                ID,
+                OutputMode::Tail(200),
+                Some(Duration::from_secs(5)),
+                |_| {},
+            )
+            .await
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn runs_wait_follows_a_run_like_run_does() {
+        let steps = vec![
+            Step::Read,
+            Step::Send(ServerMessage::RunFinished {
+                info: finished_info(10),
+                changed_files: vec![],
+            }),
+            Step::Read,
+            Step::Send(chunk(0, 10, "last line\n", true)),
+        ];
+        let (driven, seen) = wait_fake(current_version(), steps).await;
+        assert!(driven.error.is_none());
+        assert!(matches!(&seen[0], ClientMessage::RunWait { id } if id == ID));
+        assert!(matches!(&seen[1], ClientMessage::RunLogRead { id, .. } if id == ID));
+        match driven.outcome {
+            HostOutcome::Finished(f) => {
+                assert_eq!(f.info.exit_code, Some(0));
+                assert_eq!(f.output.unwrap().text, "last line\n");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_wait_reports_an_unknown_run_and_a_drop() {
+        let steps = vec![
+            Step::Read,
+            Step::Send(ServerMessage::Error {
+                message: "run: no run k3f9a2b8c1d0".into(),
+            }),
+        ];
+        let (driven, _) = wait_fake(current_version(), steps).await;
+        assert_eq!(
+            driven.outcome,
+            HostOutcome::Failed {
+                id: Some(ID.into()),
+                message: "run: no run k3f9a2b8c1d0".into()
+            }
+        );
+        let (driven, _) = wait_fake(current_version(), vec![Step::Read, Step::Hangup]).await;
+        assert!(matches!(
+            driven.error,
+            Some(ExchangeError::ClosedBeforeReply)
+        ));
+        assert!(matches!(
+            driven.outcome,
+            HostOutcome::Failed { id: Some(_), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn runs_wait_needs_a_0_5_server() {
+        let (driven, seen) = wait_fake(codec::pack_version(0, 4, 0), vec![Step::Read]).await;
+        assert!(seen.is_empty(), "nothing after the hello");
+        let e = driven.error.expect("an error");
+        assert_eq!(
+            describe_local_error(&e, &RUN_WAIT),
+            "the server on this machine is loomtty 0.4.0; runs wait needs 0.5.0 or newer"
+        );
     }
 }

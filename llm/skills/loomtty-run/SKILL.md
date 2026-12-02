@@ -24,6 +24,7 @@ loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
 loomtty runs ls   [HOST] [-n 20] [--json]
 loomtty runs log  [HOST:]ID [--tail N | --all]
 loomtty runs stop [HOST:]ID
+loomtty runs wait [HOST:]ID [--tail N | --all] [--json]
 ```
 
 `HOST` is a `[[remote.hosts]]` name from the loomtty config, or `local`
@@ -130,11 +131,14 @@ the run's address. The run continues on the server:
 loomtty runs log build:k3f9a2b8c1d0       # output so far, or the result
 loomtty runs stop build:k3f9a2b8c1d0      # stop it (exit 3 if it had already ended)
 loomtty runs ls build                     # recent runs and their results
+loomtty runs wait build:k3f9a2b8c1d0      # wait for the end; same output and exit code as run
 ```
 
 For a run you expect to outlast your own tool's timeout, start it with
-`--no-wait` (prints `build:<ID>`), then check back with `runs ls` /
-`runs log` instead of holding a call open for hours.
+`--no-wait` (prints `build:<ID>`), then `loomtty runs wait build:<ID>` (in
+the background if your tool has a time limit) instead of polling `runs ls`.
+`runs wait` on a run that has ended returns at once. It needs loomtty 0.5.0
+on the host; with an older one, poll `runs ls` / `runs log`.
 
 ## `--tree`
 

@@ -68,18 +68,27 @@ pub(crate) const PEER: Protocol = Protocol {
     ],
 };
 
+const RUN_REPLIES: &[&str] = &[
+    "RunStarted",
+    "RunFinished",
+    "RunList",
+    "RunLogChunk",
+    "RunStopReply",
+    "Error",
+];
+
 /// `loomtty run` / `loomtty runs`.
 pub(crate) const RUN: Protocol = Protocol {
     feature: "run",
     min_version: codec::MIN_RUN_VERSION,
-    replies: &[
-        "RunStarted",
-        "RunFinished",
-        "RunList",
-        "RunLogChunk",
-        "RunStopReply",
-        "Error",
-    ],
+    replies: RUN_REPLIES,
+};
+
+/// `loomtty runs wait` (`RunWait`, then the log reads of `run`).
+pub(crate) const RUN_WAIT: Protocol = Protocol {
+    feature: "runs wait",
+    min_version: codec::VERSION_0_5_0,
+    replies: RUN_REPLIES,
 };
 
 /// Where a request goes.
@@ -1345,6 +1354,15 @@ pub(crate) mod tests {
                 &RUN
             ),
             "the server at build (me@build.example) is loomtty 0.3.0; run needs 0.4.0 or newer"
+        );
+        assert_eq!(
+            describe_ssh_error(
+                &ExchangeError::TooOld(codec::pack_version(0, 4, 0)),
+                &t,
+                "",
+                &RUN_WAIT
+            ),
+            "the server at build (me@build.example) is loomtty 0.4.0; runs wait needs 0.5.0 or newer"
         );
     }
 }

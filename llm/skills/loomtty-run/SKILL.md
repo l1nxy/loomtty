@@ -20,7 +20,7 @@ The run belongs to the server: losing the connection does not stop it.
 loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
             [--allow-large] [--cwd DIR] [--no-sync] [--env K=V]...
             [--session NAME] [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
-            -- PROGRAM [ARG...]
+            [--pipe] -- PROGRAM [ARG...]
 loomtty runs ls   [HOST] [-n 20] [--json]
 loomtty runs log  [HOST:]ID [--tail N | --all]
 loomtty runs stop [HOST:]ID
@@ -98,6 +98,30 @@ turns this off.
 - From Git Bash on Windows, POSIX paths in arguments are rewritten to
   `C:/Program Files/Git/...` before loomtty sees them; loomtty prints a note
   when it spots one. Set `MSYS_NO_PATHCONV=1` for remote POSIX paths.
+
+## Output for parsing: `--pipe`
+
+`--pipe` runs the command without a terminal and writes its stdout and stderr
+back exactly as written, to loomtty's own stdout and stderr: no block, no
+`started` line, no wrapping, the two streams apart. Use it when you parse the
+output or redirect it to a file:
+
+```sh
+head=$(loomtty run --pipe --on mac -- git rev-parse HEAD)
+loomtty run --pipe --on build -- cargo metadata --format-version 1 > meta.json
+```
+
+- One host only; not with `--json`, `--tail`, `--all`, `--session`.
+- Same exit codes. loomtty's own messages go to stderr starting with
+  `loomtty: ` (for example `loomtty: [mac] <ID> timed out: ...`).
+- `runs wait ADDR` prints a `--pipe` run the same way (without `--json`,
+  `--tail`, `--all`); `runs log ADDR` prints its whole stdout and stderr.
+- The output arrives after the run ends, up to 64 MiB per stream. Bytes are not
+  converted (a Windows program may write its code page). A background process
+  the command leaves behind is given 3 s, then the run ends without the rest
+  of its output.
+- Needs loomtty 0.5.0 on the host; for build and test logs meant to be read,
+  leave `--pipe` out.
 
 ## Reading the result
 

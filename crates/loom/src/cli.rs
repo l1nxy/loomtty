@@ -366,6 +366,11 @@ pub struct RunArgs {
     /// Print one JSON array with an object per host
     #[arg(long)]
     pub json: bool,
+    /// Run without a terminal: the program's stdout and stderr come back
+    /// as they were written, on this command's stdout and stderr (one host
+    /// only; needs loomtty 0.5.0 there)
+    #[arg(long, conflicts_with_all = ["json", "tail", "all", "session"])]
+    pub pipe: bool,
     /// The program and its arguments, passed as they are
     #[arg(last = true, required = true, num_args = 1.., value_name = "PROGRAM [ARG]...")]
     pub argv: Vec<String>,
@@ -1137,6 +1142,23 @@ mod tests {
             run_parse_error(&["run", "--no-wait", "--all", "--", "ls"]),
             ErrorKind::ArgumentConflict
         );
+        for other in [
+            &["--json"][..],
+            &["--tail", "5"],
+            &["--all"],
+            &["--session", "work"],
+        ] {
+            let mut args = vec!["run", "--pipe"];
+            args.extend_from_slice(other);
+            args.extend_from_slice(&["--", "ls"]);
+            assert_eq!(
+                run_parse_error(&args),
+                ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
+        }
+        let a = parse_run(&["--pipe", "--on", "mac", "--no-wait", "--tree", "--", "ls"]);
+        assert!(a.pipe && a.no_wait && a.tree);
         for bad in ["0", "604801", "x"] {
             assert_eq!(
                 run_parse_error(&["run", "--timeout", bad, "--", "ls"]),

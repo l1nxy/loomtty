@@ -268,7 +268,7 @@ Run a command in a real pane on this machine or on saved
 loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
             [--allow-large] [--cwd DIR] [--env K=V]... [--session NAME]
             [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
-            -- PROGRAM [ARG...]
+            [--pipe] -- PROGRAM [ARG...]
 ```
 
 Everything after `--` is the program and its arguments, passed as they are:
@@ -293,6 +293,7 @@ literally. For a pipeline or `&&`, run a shell explicitly
 | `--tail <lines>` | `200` | Lines of output to print per host. `0` prints none. |
 | `--all` | off | Print the whole output. |
 | `--json` | off | Print one JSON array instead of text (see below). |
+| `--pipe` | off | Run without a terminal and write the command's stdout and stderr back unchanged (see below). One host only; not with `--json`, `--tail`, `--all` or `--session`. |
 
 **While it runs.** As soon as a host has started the run, a line
 `[HOST] started ID` goes to stderr. Ctrl+C only disconnects: the command
@@ -381,6 +382,22 @@ itself exits with `125` still shows `"reason": "exited"` in `--json`.
 | `changed_files` | `--tree`: files the command changed in the build directory (at most 200). |
 | `output` | The printed part of the output (the `--tail` lines or all), or `null`. |
 
+**`--pipe`.** The command runs without a pane: stdin is the null device, and
+stdout and stderr are each kept byte for byte on the host (`runs/<id>.out`,
+`runs/<id>.err`, up to 64 MiB each; output past that is dropped and the run
+marked truncated). When it has ended loomtty writes its stdout to its own
+stdout and its stderr to its own stderr, unchanged, and prints no block and no
+`started` line. Its own messages go to stderr starting with `loomtty: `: a
+result other than a normal exit (`loomtty: [HOST] ID timed out: ...`), a
+server message, dropped output or an output read that failed. The exit status
+is as above. With `--no-wait` the run address is printed as usual. On Windows
+the command is started without a console window, with the same registry
+`PATH` a pane run gets. A process the
+command leaves running may keep its output open: 3 seconds after the command
+exits the run ends with what has arrived, and the message says so; that
+process is not stopped. `--pipe` needs loomtty 0.5.0 on the host (an older
+server is reported as such, `125`).
+
 **`--tree`.** loomtty uses the system `git` (never a shell) to:
 
 1. find the repository root; refuse a repository without a commit, and
@@ -440,10 +457,10 @@ loomtty runs wait [HOST:]ID [--tail LINES | --all] [--json]
 
 | Subcommand | Description |
 | ---------- | ----------- |
-| `ls` | The newest runs on this machine or on `HOST`: `ID`, `RESULT`, `STARTED`, `TIME`, `LINES` and `COMMAND`. `--json` prints `{"host", "runs"}`, each run with `id`, `state`, `reason`, `exit_code`, `command`, `cwd`, `session`, `started_ms`, `duration_ms`, `output_bytes`, `output_lines`, `truncated` and `message`. |
-| `log` | Print a run's output: the last 200 lines by default, `--tail N` lines, or `--all`. Works while the run is still going (what it has written so far). |
+| `ls` | The newest runs on this machine or on `HOST`: `ID`, `RESULT`, `STARTED`, `TIME`, `LINES` (`pipe` for a `--pipe` run) and `COMMAND`. `--json` prints `{"host", "runs"}`, each run with `id`, `state`, `reason`, `exit_code`, `command`, `cwd`, `session`, `started_ms`, `duration_ms`, `output_bytes`, `output_lines`, `truncated`, `message` and `pipe` (`{"stdout_bytes", "stderr_bytes"}` for a `--pipe` run, else `null`). |
+| `log` | Print a run's output: the last 200 lines by default, `--tail N` lines, or `--all`. Works while the run is still going (what it has written so far). For a `--pipe` run: all of its stdout to stdout and its stderr to stderr, unchanged (`--tail` is refused). |
 | `stop` | Stop a run and its whole process tree. Prints `stopped HOST:ID`; exits `3` (printing `... had already ended`) when the run was no longer running. |
-| `wait` | Wait until a run ends (at once if it has ended) and print its result exactly as `loomtty run` would have: the block (or with `--json` an array with one object), the last 200 lines by default, and the same exit status (the command's code, `124`, `125`, `126`). Ctrl+C only stops the waiting and prints the `runs log` / `runs stop` lines. Needs loomtty 0.5.0 on that host; an older server is reported as such (`125`). |
+| `wait` | Wait until a run ends (at once if it has ended) and print its result exactly as `loomtty run` would have: the block (or with `--json` an array with one object), the last 200 lines by default, and the same exit status (the command's code, `124`, `125`, `126`). Ctrl+C only stops the waiting and prints the `runs log` / `runs stop` lines. A `--pipe` run's output is written as `run --pipe` writes it; `--json`, `--tail` and `--all` are refused for one (`125`). Needs loomtty 0.5.0 on that host; an older server is reported as such (`125`). |
 
 `HOST` is a `[[remote.hosts]]` name or `local`; a bare `ID` is a run on this
 machine. `runs` exits with `0` on success, `1` on error, `2` on invalid usage

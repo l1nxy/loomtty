@@ -6,6 +6,7 @@ mod peer;
 mod restore;
 mod run;
 mod run_log;
+mod run_pipe;
 mod run_tree;
 mod session_mgmt;
 mod template;
@@ -635,7 +636,8 @@ impl Server {
             | ClientMessage::RunQuery { .. }
             | ClientMessage::RunLogRead { .. }
             | ClientMessage::RunStop { .. }
-            | ClientMessage::RunWait { .. } => {
+            | ClientMessage::RunWait { .. }
+            | ClientMessage::RunPipeRead { .. } => {
                 self.handle_run(msg, client_id, &mut responses);
             }
 

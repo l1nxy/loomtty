@@ -313,6 +313,7 @@ fn spec(argv: Vec<String>) -> RunSpec {
         session: String::new(),
         timeout_ms: None,
         tree: None,
+        pipe: None,
     }
 }
 
@@ -1089,6 +1090,7 @@ fn fake_run(dir: &Path, id: &str, log: &str, started_ms: u64, message: &str) {
         output_lines: log.lines().count() as u64,
         truncated: false,
         message: message.into(),
+        streams: None,
     };
     run_log::write_record(dir, &info, &[]).unwrap();
 }
@@ -1420,6 +1422,7 @@ fn tree_spec(repo: &Path, dir: &Path, commit: &str, argv: Vec<String>) -> RunSpe
             dir: dir.to_string_lossy().into_owned(),
             commit: commit.to_string(),
         }),
+        pipe: None,
     }
 }
 
@@ -1724,4 +1727,287 @@ async fn a_hook_left_running_does_not_hold_up_the_run() {
     let (_, info, _) = tree_run(&h, &mut rx, tree_spec(&repo, &dir, &head, cat_file())).await;
     assert_eq!(info.reason, Some(RunEnd::Exited), "{}", info.message);
     assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+// ── --pipe runs ─────────────────────────────────────────────────────
+
+impl Harness {
+    /// A control client of 0.5.0, which gets `RunInfo::streams`.
+    async fn connect_current(&self, id: u64) -> mpsc::Receiver<Bytes> {
+        let (tx, rx) = mpsc::channel(256);
+        self.state.lock().await.clients.insert(
+            id,
+            ClientState {
+                peer_version: loom_protocol::codec::VERSION_0_5_0,
+                ..client_state(id, tx, CONTROL)
+            },
+        );
+        rx
+    }
+
+    /// The whole of one stream of a pipe run, in `max`-byte reads.
+    async fn pipe_bytes(
+        &self,
+        cid: u64,
+        rx: &mut mpsc::Receiver<Bytes>,
+        id: &str,
+        stream: RunStream,
+        max: u32,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            self.request(
+                cid,
+                ClientMessage::RunPipeRead {
+                    id: id.to_string(),
+                    stream,
+                    offset: out.len() as u64,
+                    max_bytes: max,
+                },
+            )
+            .await;
+            match recv(rx).await {
+                ServerMessage::RunPipeChunk {
+                    offset, data, eof, ..
+                } => {
+                    assert_eq!(offset, out.len() as u64);
+                    out.extend(data);
+                    if eof {
+                        return out;
+                    }
+                }
+                other => panic!("expected RunPipeChunk, got {other:?}"),
+            }
+        }
+    }
+}
+
+fn piped(argv: Vec<String>) -> RunSpec {
+    RunSpec {
+        pipe: Some(true),
+        ..spec(argv)
+    }
+}
+
+/// Write `out` to stdout and `err` to stderr from files in `dir` (so any
+/// byte values get through the shell), then exit with 5.
+fn cat_both(dir: &Path, out: &[u8], err: &[u8]) -> RunSpec {
+    fs::write(dir.join("out.bin"), out).unwrap();
+    fs::write(dir.join("err.bin"), err).unwrap();
+    let script = if cfg!(windows) {
+        "type out.bin& type err.bin 1>&2& exit 5"
+    } else {
+        "cat out.bin; cat err.bin >&2; exit 5"
+    };
+    RunSpec {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..piped(shell(script))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_run_keeps_stdout_and_stderr_apart_byte_for_byte() {
+    let h = Harness::new().await;
+    let mut rx = h.connect_current(1).await;
+    // Not UTF-8, no final newline.
+    let out: Vec<u8> = vec![b'a', 0xff, 0xfe, 0x80, b'\r', b'\n', b'z'];
+    let err: Vec<u8> = vec![0xc3, b'x', 0x00, b'e'];
+    h.start(1, cat_both(h.tmp.path(), &out, &err), true).await;
+    let id = expect_started(&mut rx).await;
+    let (info, _) = expect_finished(&mut rx).await;
+    assert_eq!(info.reason, Some(RunEnd::Exited), "{}", info.message);
+    assert_eq!(info.exit_code, Some(5));
+    assert_eq!(info.session, "", "no pane, no session");
+    assert_eq!(
+        info.streams,
+        Some(RunStreams {
+            stdout_bytes: out.len() as u64,
+            stderr_bytes: err.len() as u64,
+        })
+    );
+    assert!(info.message.is_empty(), "{}", info.message);
+    for max in [0, 2] {
+        assert_eq!(
+            h.pipe_bytes(1, &mut rx, &id, RunStream::Stdout, max).await,
+            out
+        );
+        assert_eq!(
+            h.pipe_bytes(1, &mut rx, &id, RunStream::Stderr, max).await,
+            err
+        );
+    }
+    // No pane was opened anywhere.
+    assert!(!h.state.lock().await.sessions.contains_key("jobs"));
+
+    // The text log is not this run's output.
+    let refused = expect_error(
+        h.log(
+            1,
+            &mut rx,
+            &id,
+            RunLogRange::Tail {
+                lines: 10,
+                max_bytes: 0,
+            },
+        )
+        .await,
+    );
+    assert!(refused.contains("--pipe"), "{refused}");
+    // A pane run has no streams to read.
+    h.start(1, spec(print_and_exit()), true).await;
+    let pane_run = expect_started(&mut rx).await;
+    let (pane_info, _) = expect_finished(&mut rx).await;
+    assert_eq!(pane_info.streams, None);
+    h.request(
+        1,
+        ClientMessage::RunPipeRead {
+            id: pane_run,
+            stream: RunStream::Stdout,
+            offset: 0,
+            max_bytes: 0,
+        },
+    )
+    .await;
+    let refused = expect_error(recv(&mut rx).await);
+    assert!(refused.contains("did not run with --pipe"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_client_sees_a_pipe_run_without_streams() {
+    let h = Harness::new().await;
+    let mut rx = h.connect_current(1).await;
+    h.start(1, cat_both(h.tmp.path(), b"o", b"e"), true).await;
+    let id = expect_started(&mut rx).await;
+    let (info, _) = expect_finished(&mut rx).await;
+    assert!(info.streams.is_some());
+
+    // `connect` makes a 0.4.0 client.
+    let mut old = h.connect(2).await;
+    h.request(
+        2,
+        ClientMessage::RunQuery {
+            id: Some(id.clone()),
+            limit: 0,
+        },
+    )
+    .await;
+    let frame = tokio::time::timeout(REPLY_WAIT, old.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // The 0.4 shape of a `RunList`: `{"RunList": [runs]}` with thirteen
+    // fields per run (a longer array would not decode).
+    type RunInfoV04 = (
+        String,
+        RunState,
+        Option<RunEnd>,
+        Option<i32>,
+        String,
+        String,
+        String,
+        u64,
+        Option<u64>,
+        u64,
+        u64,
+        bool,
+        String,
+    );
+    let old_reply: HashMap<String, (Vec<RunInfoV04>,)> =
+        rmp_serde::from_slice(&frame[5..]).expect("0.4 decodes it");
+    let (runs,) = &old_reply["RunList"];
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].0, id);
+    let message = expect_error(
+        h.log(
+            2,
+            &mut old,
+            &id,
+            RunLogRange::Bytes {
+                offset: 0,
+                max_bytes: 0,
+            },
+        )
+        .await,
+    );
+    assert!(message.contains("0.5.0"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_run_times_out_and_stops_like_a_pane_run() {
+    let h = Harness::new().await;
+    let mut rx = h.connect_current(1).await;
+    let started = Instant::now();
+    h.start(
+        1,
+        RunSpec {
+            timeout_ms: Some(1000),
+            ..piped(print_then_wait(60))
+        },
+        true,
+    )
+    .await;
+    let id = expect_started(&mut rx).await;
+    let (info, _) = expect_finished(&mut rx).await;
+    assert_eq!(info.reason, Some(RunEnd::TimedOut), "{}", info.message);
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let out = h.pipe_bytes(1, &mut rx, &id, RunStream::Stdout, 0).await;
+    assert!(out.starts_with(b"first"), "{out:?}");
+
+    h.start(1, piped(quiet(60)), true).await;
+    let id = expect_started(&mut rx).await;
+    // Seen as running, with its streams.
+    let runs = h.query(1, &mut rx, &id).await;
+    assert_eq!(runs[0].state, RunState::Running);
+    assert!(runs[0].streams.is_some());
+    h.request(1, ClientMessage::RunStop { id: id.clone() })
+        .await;
+    let mut finished = None;
+    let mut stopped = None;
+    while finished.is_none() || stopped.is_none() {
+        match recv(&mut rx).await {
+            ServerMessage::RunStopReply { stopped: s, .. } => stopped = Some(s),
+            ServerMessage::RunFinished { info, .. } => finished = Some(info),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(stopped, Some(true));
+    assert_eq!(finished.unwrap().reason, Some(RunEnd::Stopped));
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_run_works_with_a_tree() {
+    let h = Harness::new().await;
+    let mut rx = h.connect_current(1).await;
+    let (repo, head) = make_repo(h.tmp.path(), "repo");
+    let dir = h.tmp.path().join("builds").join("piped");
+    let (id, info, _) = tree_run(
+        &h,
+        &mut rx,
+        RunSpec {
+            pipe: Some(true),
+            ..tree_spec(&repo, &dir, &head, cat_file())
+        },
+    )
+    .await;
+    assert_eq!(info.reason, Some(RunEnd::Exited), "{}", info.message);
+    let out = h.pipe_bytes(1, &mut rx, &id, RunStream::Stdout, 0).await;
+    assert_eq!(out, b"one\n");
+    assert!(
+        h.pipe_bytes(1, &mut rx, &id, RunStream::Stderr, 0)
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_run_that_cannot_start_is_refused() {
+    let h = Harness::new().await;
+    let mut rx = h.connect_current(1).await;
+    h.start(1, piped(vec!["loomtty-no-such-program-xyz".into()]), true)
+        .await;
+    let (info, _) = expect_finished(&mut rx).await;
+    assert_eq!(info.reason, Some(RunEnd::StartFailed));
+    assert!(info.id.is_empty());
+    assert!(info.streams.is_some());
 }

@@ -133,6 +133,38 @@ sync sessions (`mutagen sync list`):
   Mutagen daemon (loomtty does not start it) or a matching session, `run`
   behaves as it would without Mutagen.
 
+## Output for programs (`--pipe`)
+
+The pane's log suits people and agents reading build output, not parsing:
+stdout and stderr are mixed, long lines are wrapped at 200 columns, and on
+Windows the console redraws it. With `--pipe` the command runs without a
+terminal, and its output comes back exactly as it was written:
+
+```bash
+head=$(loomtty run --pipe --on mac -- git rev-parse HEAD)   # only those 41 bytes
+loomtty run --pipe --on build -- cargo metadata --format-version 1 > meta.json 2> err.txt
+```
+
+- The command's stdin is empty; its stdout and stderr go, byte for byte and
+  apart, to files on that machine (up to 64 MiB each; past that the rest is
+  dropped). Once it has ended, loomtty writes them to its own stdout and
+  stderr. Nothing is converted: a Windows program may write its console code
+  page, not UTF-8.
+- No result block and no `started` line. stderr carries only the command's
+  stderr and loomtty's own messages, which start with `loomtty: `. The exit
+  status is as without `--pipe`.
+- One host per run, and not with `--json`, `--tail`, `--all` or `--session`.
+  `--tree`, `--cwd`, `--env`, `--timeout` and `--no-wait` work as usual.
+- `runs wait ADDR` prints a `--pipe` run's output the same way (without
+  `--json`, `--tail` or `--all`), and `runs log ADDR` writes all of its stdout
+  and stderr (no `--tail`). `runs ls` shows `pipe` in the `LINES` column.
+- A process the command started and left running keeps its output open.
+  loomtty waits 3 seconds for it after the command exits, then keeps what it
+  has and says so. That process is not stopped.
+- The output comes back after the run, not while it runs. There is no pane,
+  so a program that behaves differently without a terminal (colours, progress
+  bars) does so here.
+
 ## Connection pool
 
 Opening an ssh connection takes a few seconds, most of the fixed cost of a
@@ -200,8 +232,10 @@ machine, which keeps it open for the next command:
 
 ## Requirements
 
-- loomtty 0.4.0 or newer on both ends; `runs wait` needs 0.5.0 on the host
-  that runs the command, the connection pool 0.5.0 on this machine.
+- loomtty 0.4.0 or newer on both ends; `runs wait` and `--pipe` need 0.5.0
+  on the host that runs the command, the connection pool 0.5.0 on this
+  machine. A 0.4 `loomtty runs` lists `--pipe` runs but cannot print their
+  output.
 - On each remote host, `[remote] enabled = true` and a running
   `loomtty-server`, reachable over ssh without a password prompt (keys or an
   agent), as for [remote attach](/guide/remote-attach).

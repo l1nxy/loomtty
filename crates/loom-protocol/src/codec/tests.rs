@@ -1109,6 +1109,7 @@ fn sample_run_info() -> RunInfo {
         output_lines: 1234,
         truncated: false,
         message: String::new(),
+        streams: None,
     }
 }
 
@@ -1132,6 +1133,7 @@ fn sample_run_spec() -> RunSpec {
             dir: "D:/builds/project/feat-run".to_string(),
             commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
         }),
+        pipe: None,
     }
 }
 
@@ -1179,6 +1181,98 @@ fn run_types_survive_msgpack_roundtrip() {
     ] {
         let back: RunLogRange = rmp_serde::from_slice(&rmp_serde::to_vec(&range).unwrap()).unwrap();
         assert_eq!(back, range);
+    }
+}
+
+/// `RunSpec` / `RunInfo` as a 0.4 peer encodes and decodes them.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RunSpecV04 {
+    argv: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    session: String,
+    timeout_ms: Option<u64>,
+    tree: Option<RunTree>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RunInfoV04 {
+    id: String,
+    state: RunState,
+    reason: Option<RunEnd>,
+    exit_code: Option<i32>,
+    command: String,
+    cwd: String,
+    session: String,
+    started_ms: u64,
+    duration_ms: Option<u64>,
+    output_bytes: u64,
+    output_lines: u64,
+    truncated: bool,
+    message: String,
+}
+
+#[test]
+fn pipe_fields_are_left_out_unless_set() {
+    // Unset, the new fields are not encoded: a 0.4 peer decodes the rest.
+    let spec = sample_run_spec();
+    let old: RunSpecV04 = rmp_serde::from_slice(&rmp_serde::to_vec(&spec).unwrap()).unwrap();
+    assert_eq!(old.argv, spec.argv);
+    let info = sample_run_info();
+    let old: RunInfoV04 = rmp_serde::from_slice(&rmp_serde::to_vec(&info).unwrap()).unwrap();
+    assert_eq!(old.id, info.id);
+
+    // Set, a 0.4 peer rejects them: that is why they go only to 0.5 peers.
+    let piped = RunSpec {
+        pipe: Some(true),
+        ..sample_run_spec()
+    };
+    let bytes = rmp_serde::to_vec(&piped).unwrap();
+    assert!(rmp_serde::from_slice::<RunSpecV04>(&bytes).is_err());
+    let back: RunSpec = rmp_serde::from_slice(&bytes).unwrap();
+    assert!(back.is_pipe());
+    let with_streams = RunInfo {
+        streams: Some(RunStreams {
+            stdout_bytes: 1,
+            stderr_bytes: 2,
+        }),
+        ..sample_run_info()
+    };
+    let bytes = rmp_serde::to_vec(&with_streams).unwrap();
+    assert!(rmp_serde::from_slice::<RunInfoV04>(&bytes).is_err());
+    let back: RunInfo = rmp_serde::from_slice(&bytes).unwrap();
+    assert_eq!(back, with_streams);
+
+    // What a 0.4 peer sends still decodes, with the fields unset.
+    let old = RunSpecV04 {
+        argv: vec!["ls".into()],
+        cwd: None,
+        env: vec![],
+        session: String::new(),
+        timeout_ms: None,
+        tree: None,
+    };
+    let back: RunSpec = rmp_serde::from_slice(&rmp_serde::to_vec(&old).unwrap()).unwrap();
+    assert!(!back.is_pipe());
+}
+
+#[test]
+fn a_pipe_chunk_carries_its_bytes_as_bin() {
+    // Every byte value, as it is: one wire byte per data byte.
+    let data: Vec<u8> = (0..=255u8).cycle().take(512 * 1024).collect();
+    let msg = ServerMessage::RunPipeChunk {
+        id: "k3f9a2b8c1d0".to_string(),
+        stream: RunStream::Stdout,
+        offset: 7,
+        data: data.clone(),
+        eof: false,
+    };
+    let bytes = rmp_serde::to_vec(&msg).unwrap();
+    assert!(bytes.len() < data.len() + 128, "{} bytes", bytes.len());
+    assert!(bytes.len() < MAX_CONTROL_FRAME_LEN as usize);
+    match rmp_serde::from_slice::<ServerMessage>(&bytes).unwrap() {
+        ServerMessage::RunPipeChunk { data: back, .. } => assert_eq!(back, data),
+        other => panic!("expected RunPipeChunk, got {other:?}"),
     }
 }
 
@@ -1482,6 +1576,23 @@ async fn frame_roundtrip_server_message_variants() {
         ServerMessage::RelayReady {
             version: VERSION_0_5_0,
         },
+        ServerMessage::RunFinished {
+            info: RunInfo {
+                streams: Some(RunStreams {
+                    stdout_bytes: 41,
+                    stderr_bytes: 0,
+                }),
+                ..sample_run_info()
+            },
+            changed_files: vec![],
+        },
+        ServerMessage::RunPipeChunk {
+            id: "k3f9a2b8c1d0".to_string(),
+            stream: RunStream::Stdout,
+            offset: 0,
+            data: vec![0xff, 0xfe, 0x00, b'\n', 0x80],
+            eof: true,
+        },
     ];
 
     for msg in cases {
@@ -1647,6 +1758,7 @@ async fn frame_roundtrip_client_message_variants() {
                 session: "main".to_string(),
                 timeout_ms: None,
                 tree: None,
+                pipe: Some(true),
             },
             wait: false,
         },
@@ -1684,6 +1796,12 @@ async fn frame_roundtrip_client_message_variants() {
             ssh_port: 22,
         },
         ClientMessage::RelayClose,
+        ClientMessage::RunPipeRead {
+            id: "k3f9a2b8c1d0".to_string(),
+            stream: RunStream::Stderr,
+            offset: 4096,
+            max_bytes: 512 * 1024,
+        },
     ];
 
     for msg in cases {

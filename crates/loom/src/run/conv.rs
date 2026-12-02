@@ -1,11 +1,12 @@
 //! One host's `loomtty run` conversation: `RunStart`, then `RunStarted`
 //! and (unless `--no-wait`) `RunFinished`, then the output with
 //! `RunLogRead` on the same connection. `loomtty runs wait` is the same
-//! from `RunFinished` on, after a `RunWait`.
+//! from `RunFinished` on, after a `RunWait`. A `--pipe` run's output is
+//! its two streams, read with `RunPipeRead` instead.
 
-use super::render::{Finished, HostOutcome, Output};
+use super::render::{Finished, HostOutcome, Output, PipeOutput};
 use crate::rpc::{Conversation, ExchangeError, within};
-use loom_protocol::message::{ClientMessage, RunLogRange, RunSpec, ServerMessage};
+use loom_protocol::message::{ClientMessage, RunLogRange, RunSpec, RunStream, ServerMessage};
 use loom_session::run::{RUN_LOG_CHUNK_MAX, validate_run_id};
 use std::time::Duration;
 
@@ -211,12 +212,37 @@ async fn follow(
         changed_files,
         output: None,
         output_error: None,
+        pipe: None,
     };
-    let skip = finished.info.id.is_empty()
-        || finished.info.output_bytes == 0
-        || mode == OutputMode::Tail(0)
-        || validate_run_id(&finished.info.id).is_err();
-    if skip {
+    if finished.info.id.is_empty() || validate_run_id(&finished.info.id).is_err() {
+        return Driven::done(HostOutcome::Finished(Box::new(finished)));
+    }
+    // A `--pipe` run: both streams, whole.
+    if let Some(streams) = finished.info.streams {
+        on_finished(&finished.info.id);
+        let read = read_pipes(
+            conv,
+            &finished.info.id,
+            reply_limit,
+            |stream| match stream {
+                RunStream::Stdout => streams.stdout_bytes,
+                RunStream::Stderr => streams.stderr_bytes,
+            },
+        )
+        .await;
+        match read {
+            Ok(Ok(pipe)) => finished.pipe = Some(pipe),
+            Ok(Err(message)) => finished.output_error = Some(message),
+            Err(e) => {
+                return Driven {
+                    outcome: HostOutcome::Finished(Box::new(finished)),
+                    error: Some(e),
+                };
+            }
+        }
+        return Driven::done(HostOutcome::Finished(Box::new(finished)));
+    }
+    if finished.info.output_bytes == 0 || mode == OutputMode::Tail(0) {
         return Driven::done(HostOutcome::Finished(Box::new(finished)));
     }
     on_finished(&finished.info.id);
@@ -312,11 +338,60 @@ pub(crate) async fn read_log_with(
     }
 }
 
+/// Read both streams of the `--pipe` run `id` from the start, in chunks;
+/// a stream whose size (`size`) is 0 is not asked for. Errors as for
+/// [`read_log`].
+pub(crate) async fn read_pipes(
+    conv: &mut Conversation,
+    id: &str,
+    reply_limit: Option<Duration>,
+    size: impl Fn(RunStream) -> u64,
+) -> Result<Result<PipeOutput, String>, ExchangeError> {
+    let mut out = PipeOutput::default();
+    for stream in [RunStream::Stdout, RunStream::Stderr] {
+        if size(stream) == 0 {
+            continue;
+        }
+        let bytes = match stream {
+            RunStream::Stdout => &mut out.stdout,
+            RunStream::Stderr => &mut out.stderr,
+        };
+        loop {
+            let request = ClientMessage::RunPipeRead {
+                id: id.to_string(),
+                stream,
+                offset: bytes.len() as u64,
+                max_bytes: RUN_LOG_CHUNK_MAX,
+            };
+            let reply = within(reply_limit, async {
+                conv.send(&request).await?;
+                conv.recv().await
+            })
+            .await?;
+            match reply {
+                ServerMessage::RunPipeChunk {
+                    offset, data, eof, ..
+                } if offset == bytes.len() as u64 => {
+                    let stuck = data.is_empty();
+                    bytes.extend(data);
+                    // An empty chunk short of the end would loop forever.
+                    if eof || stuck {
+                        break;
+                    }
+                }
+                ServerMessage::Error { message } => return Ok(Err(message)),
+                other => return Ok(Err(unexpected(&other))),
+            }
+        }
+    }
+    Ok(Ok(out))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::rpc::tests::{current_version, write_server_hello};
-    use crate::rpc::{RUN, RUN_WAIT, Target, describe_local_error};
+    use crate::rpc::{RUN, RUN_PIPE, RUN_WAIT, Target, describe_local_error};
     use loom_protocol::codec::{self, Frame};
     use loom_protocol::message::{RunEnd, RunInfo};
     use tokio::io::AsyncWriteExt;
@@ -325,6 +400,7 @@ pub(crate) mod tests {
 
     /// What the fake server does after the hello.
     #[derive(Clone)]
+    #[allow(clippy::large_enum_variant)]
     pub(crate) enum Step {
         /// Read one request and keep it.
         Read,
@@ -392,6 +468,7 @@ pub(crate) mod tests {
             session: String::new(),
             timeout_ms: None,
             tree: None,
+            pipe: None,
         }
     }
 
@@ -765,6 +842,137 @@ pub(crate) mod tests {
         assert_eq!(
             describe_local_error(&e, &RUN_WAIT),
             "the server on this machine is loomtty 0.4.0; runs wait needs 0.5.0 or newer"
+        );
+    }
+
+    fn pipe_chunk(stream: RunStream, offset: u64, data: &[u8], eof: bool) -> ServerMessage {
+        ServerMessage::RunPipeChunk {
+            id: ID.into(),
+            stream,
+            offset,
+            data: data.to_vec(),
+            eof,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pipe_run_reads_both_streams_whole() {
+        let mut info = finished_info(0);
+        info.streams = Some(loom_protocol::message::RunStreams {
+            stdout_bytes: 4,
+            stderr_bytes: 2,
+        });
+        let steps = vec![
+            Step::Read,
+            Step::Send(ServerMessage::RunStarted { id: ID.into() }),
+            Step::Send(ServerMessage::RunFinished {
+                info,
+                changed_files: vec![],
+            }),
+            Step::Read,
+            Step::Send(pipe_chunk(RunStream::Stdout, 0, &[0xff, b'a'], false)),
+            Step::Read,
+            Step::Send(pipe_chunk(RunStream::Stdout, 2, &[0x00, 0x80], true)),
+            Step::Read,
+            Step::Send(pipe_chunk(RunStream::Stderr, 0, b"e\n", true)),
+        ];
+        let mut piped = spec();
+        piped.pipe = Some(true);
+        let (driven, seen) =
+            with_fake_server_for(&RUN_PIPE, current_version(), steps, async |conv| {
+                drive(
+                    conv,
+                    piped,
+                    true,
+                    // Ignored for a pipe run.
+                    OutputMode::Tail(0),
+                    Some(Duration::from_secs(5)),
+                    |_| {},
+                    |_| {},
+                )
+                .await
+            })
+            .await;
+        assert!(driven.error.is_none());
+        assert!(matches!(&seen[0], ClientMessage::RunStart { spec, .. } if spec.is_pipe()));
+        assert!(matches!(
+            &seen[2],
+            ClientMessage::RunPipeRead {
+                stream: RunStream::Stdout,
+                offset: 2,
+                ..
+            }
+        ));
+        match driven.outcome {
+            HostOutcome::Finished(f) => {
+                assert!(f.output.is_none());
+                let pipe = f.pipe.unwrap();
+                assert_eq!(pipe.stdout, [0xff, b'a', 0x00, 0x80]);
+                assert_eq!(pipe.stderr, b"e\n");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_is_not_read() {
+        let mut info = finished_info(0);
+        info.streams = Some(loom_protocol::message::RunStreams {
+            stdout_bytes: 0,
+            stderr_bytes: 1,
+        });
+        let steps = vec![
+            Step::Read,
+            Step::Send(ServerMessage::RunFinished {
+                info,
+                changed_files: vec![],
+            }),
+            Step::Read,
+            Step::Send(pipe_chunk(RunStream::Stderr, 0, b"x", true)),
+        ];
+        let (driven, seen) = wait_fake(current_version(), steps).await;
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(
+            &seen[1],
+            ClientMessage::RunPipeRead {
+                stream: RunStream::Stderr,
+                ..
+            }
+        ));
+        match driven.outcome {
+            HostOutcome::Finished(f) => {
+                let pipe = f.pipe.unwrap();
+                assert!(pipe.stdout.is_empty());
+                assert_eq!(pipe.stderr, b"x");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipe_needs_a_0_5_server() {
+        let (driven, seen) = with_fake_server_for(
+            &RUN_PIPE,
+            codec::pack_version(0, 4, 0),
+            vec![Step::Read],
+            async |conv| {
+                drive(
+                    conv,
+                    spec(),
+                    true,
+                    OutputMode::Tail(200),
+                    Some(Duration::from_secs(5)),
+                    |_| {},
+                    |_| {},
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(seen.is_empty(), "nothing after the hello");
+        assert_eq!(
+            describe_local_error(&driven.error.expect("an error"), &RUN_PIPE),
+            "the server on this machine is loomtty 0.4.0; --pipe needs 0.5.0 or newer"
         );
     }
 }

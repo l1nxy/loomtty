@@ -83,6 +83,7 @@ const RUN_REPLIES: &[&str] = &[
     "RunLogChunk",
     "RunStopReply",
     "Error",
+    "RunPipeChunk",
 ];
 
 /// `loomtty run` / `loomtty runs`.
@@ -95,6 +96,13 @@ pub(crate) const RUN: Protocol = Protocol {
 /// `loomtty runs wait` (`RunWait`, then the log reads of `run`).
 pub(crate) const RUN_WAIT: Protocol = Protocol {
     feature: "runs wait",
+    min_version: codec::VERSION_0_5_0,
+    replies: RUN_REPLIES,
+};
+
+/// `loomtty run --pipe`.
+pub(crate) const RUN_PIPE: Protocol = Protocol {
+    feature: "--pipe",
     min_version: codec::VERSION_0_5_0,
     replies: RUN_REPLIES,
 };
@@ -1076,6 +1084,7 @@ pub(crate) mod tests {
             output_lines: 0,
             truncated: false,
             message: String::new(),
+            streams: None,
         };
         let replies = [
             ServerMessage::RunStarted { id: String::new() },
@@ -1098,6 +1107,13 @@ pub(crate) mod tests {
             },
             ServerMessage::Error {
                 message: String::new(),
+            },
+            ServerMessage::RunPipeChunk {
+                id: String::new(),
+                stream: loom_protocol::message::RunStream::Stdout,
+                offset: 0,
+                data: vec![],
+                eof: true,
             },
         ];
         let names: Vec<String> = replies
@@ -1356,6 +1372,15 @@ pub(crate) mod tests {
                 &RUN_WAIT
             ),
             "the server at build (me@build.example) is loomtty 0.4.0; runs wait needs 0.5.0 or newer"
+        );
+        assert_eq!(
+            describe_ssh_error(
+                &ExchangeError::TooOld(codec::pack_version(0, 4, 0)),
+                &t,
+                "",
+                &RUN_PIPE
+            ),
+            "the server at build (me@build.example) is loomtty 0.4.0; --pipe needs 0.5.0 or newer"
         );
     }
 

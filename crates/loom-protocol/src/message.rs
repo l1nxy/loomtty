@@ -639,6 +639,18 @@ pub enum ClientMessage {
     /// when no request is waiting for a reply; a client that disconnects
     /// without it gets its connection closed instead.
     RelayClose,
+    /// Read up to `max_bytes` of one output stream of a `--pipe` run,
+    /// starting at byte `offset`. Answered with
+    /// [`ServerMessage::RunPipeChunk`]; a run that did not run with
+    /// `--pipe` gets [`ServerMessage::Error`]. The server clamps
+    /// `max_bytes` to `RUN_LOG_CHUNK_MAX`. Needs a server of at least
+    /// `VERSION_0_5_0`.
+    RunPipeRead {
+        id: String,
+        stream: RunStream,
+        offset: u64,
+        max_bytes: u32,
+    },
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).
@@ -830,6 +842,52 @@ pub enum ServerMessage {
     /// the remote server's packed package version from its hello; the
     /// remote's own hello is not repeated.
     RelayReady { version: u32 },
+    /// Reply to [`ClientMessage::RunPipeRead`]: the bytes of `stream`
+    /// from `offset` on, exactly as the program wrote them. `eof`: `data`
+    /// reaches the current end of the stream.
+    RunPipeChunk {
+        id: String,
+        stream: RunStream,
+        offset: u64,
+        #[serde(with = "bin")]
+        data: Vec<u8>,
+        eof: bool,
+    },
+}
+
+/// `Vec<u8>` as a msgpack `bin` (one byte per byte) instead of an array of
+/// integers (up to two bytes per byte).
+mod bin {
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(data)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl<'de> de::Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_byte_buf(Bytes)
+    }
 }
 
 /// Outcome of a [`ClientMessage::PeerSend`].
@@ -950,6 +1008,19 @@ pub struct RunSpec {
     pub timeout_ms: Option<u64>,
     /// Check out a pushed commit into a build directory first.
     pub tree: Option<RunTree>,
+    /// `Some(true)`: run without a terminal, stdout and stderr each kept
+    /// byte for byte (`loomtty run --pipe`). Left `None` (not encoded)
+    /// otherwise, so the spec still decodes on a 0.4 server; sent only to
+    /// servers of `VERSION_0_5_0` or newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipe: Option<bool>,
+}
+
+impl RunSpec {
+    /// Whether the run is a `--pipe` run.
+    pub fn is_pipe(&self) -> bool {
+        self.pipe == Some(true)
+    }
 }
 
 /// The `--tree` part of a [`RunSpec`]: the server checks out `commit` from
@@ -1001,6 +1072,25 @@ pub struct RunInfo {
     pub truncated: bool,
     /// Human-readable detail, e.g. why the run failed to start.
     pub message: String,
+    /// Set for a `--pipe` run (and only for one): the sizes of its stdout
+    /// and stderr. Sent only to clients of `VERSION_0_5_0` or newer; for
+    /// older ones the server leaves it `None` (not encoded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<RunStreams>,
+}
+
+/// Output sizes of a `--pipe` run, see [`RunInfo::streams`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStreams {
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+/// One output stream of a `--pipe` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunStream {
+    Stdout,
+    Stderr,
 }
 
 /// Lifecycle of a run. `Preparing` and `Finishing` happen only for runs

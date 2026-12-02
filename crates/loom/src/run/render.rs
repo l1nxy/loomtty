@@ -40,6 +40,15 @@ pub(crate) struct Finished {
     pub output: Option<Output>,
     /// Why the output could not be read, when that failed.
     pub output_error: Option<String>,
+    /// A `--pipe` run's streams, if they were read.
+    pub pipe: Option<PipeOutput>,
+}
+
+/// The output of a `--pipe` run, as the program wrote it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PipeOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,6 +270,63 @@ pub(crate) fn write_block(
     writeln!(out, "=== [{label}] end")
 }
 
+/// What `run --pipe` (and `runs wait` of a `--pipe` run) says on stderr
+/// besides the program's own stderr: why the run did not simply exit, a
+/// message from the server, or why the output could not be read. Every
+/// line starts with `loomtty: `.
+pub(crate) fn pipe_notes(host: Option<&str>, outcome: &HostOutcome) -> Vec<String> {
+    let label = host.unwrap_or("local");
+    let mut notes = Vec::new();
+    match outcome {
+        HostOutcome::Started { .. } => {}
+        HostOutcome::Failed { id, message } => {
+            let what = match id {
+                Some(id) => format!("[{label}] {id} error"),
+                None => format!("[{label}] error"),
+            };
+            notes.push(format!("{what}: {}", message.trim_end()));
+        }
+        HostOutcome::Finished(f) => {
+            let info = &f.info;
+            let exited = matches!(info.reason, Some(RunEnd::Exited)) && info.exit_code.is_some();
+            let message = info.message.trim_end();
+            if !exited || !message.is_empty() {
+                let mut line = if info.id.is_empty() {
+                    format!("[{label}] {}", result_text(info))
+                } else {
+                    format!("[{label}] {} {}", info.id, result_text(info))
+                };
+                if !message.is_empty() {
+                    line.push_str(&format!(": {message}"));
+                }
+                notes.push(line);
+            }
+            if info.truncated {
+                notes.push(format!(
+                    "[{label}] {} output over 64 MiB per stream was dropped",
+                    info.id
+                ));
+            }
+            if let Some(e) = &f.output_error {
+                notes.push(format!(
+                    "[{label}] {} the output could not be read ({e}); to read it: \
+                     loomtty runs log {}",
+                    info.id,
+                    address(host, &info.id)
+                ));
+            }
+        }
+    }
+    notes
+        .into_iter()
+        .flat_map(|n| {
+            n.lines()
+                .map(|l| format!("loomtty: {l}"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// `run --json`: one object per host.
 pub(crate) fn host_json(host: Option<&str>, outcome: &HostOutcome) -> serde_json::Value {
     let host = host.unwrap_or("local");
@@ -336,6 +402,10 @@ pub(crate) fn info_json(info: &RunInfo) -> serde_json::Value {
         "output_lines": info.output_lines,
         "truncated": info.truncated,
         "message": info.message,
+        "pipe": info.streams.map(|s| serde_json::json!({
+            "stdout_bytes": s.stdout_bytes,
+            "stderr_bytes": s.stderr_bytes,
+        })),
     })
 }
 
@@ -357,7 +427,11 @@ pub(crate) fn write_list(
                 fmt_time(r.started_ms),
                 r.duration_ms
                     .map_or_else(|| "-".to_string(), format_duration),
-                r.output_lines.to_string(),
+                // A `--pipe` run has no lines of text.
+                match r.streams {
+                    Some(_) => "pipe".to_string(),
+                    None => r.output_lines.to_string(),
+                },
                 r.command.clone(),
             ]
         })
@@ -410,6 +484,7 @@ pub(crate) mod tests {
             output_lines: 1234,
             truncated: false,
             message: String::new(),
+            streams: None,
         }
     }
 
@@ -419,6 +494,7 @@ pub(crate) mod tests {
             changed_files: vec![],
             output,
             output_error: None,
+            pipe: None,
         }))
     }
 
@@ -631,6 +707,7 @@ pub(crate) mod tests {
             changed_files: vec!["Cargo.lock".into()],
             output: None,
             output_error: Some("closed".into()),
+            pipe: None,
         }));
         let text = render(Some("build"), &outcome);
         assert!(
@@ -679,6 +756,7 @@ pub(crate) mod tests {
                 from_start: true,
             }),
             output_error: None,
+            pipe: None,
         }));
         let v = host_json(Some("build"), &done);
         assert_eq!(keys(&v), expected);
@@ -747,5 +825,89 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         write_list(&mut out, &[], &|_| String::new()).unwrap();
         assert_eq!(out, b"no runs\n");
+    }
+
+    #[test]
+    fn pipe_notes_say_only_what_the_exit_code_does_not() {
+        use loom_protocol::message::RunStreams;
+        let piped = |reason, exit| {
+            let mut i = info(ID, reason, exit);
+            i.streams = Some(RunStreams::default());
+            i
+        };
+        // Exited with a code: nothing to add.
+        for code in [0, 3] {
+            let outcome = finished(piped(Some(RunEnd::Exited), Some(code)), None);
+            assert!(pipe_notes(Some("mac"), &outcome).is_empty());
+        }
+        let mut i = piped(Some(RunEnd::TimedOut), None);
+        i.message = "timed out after 10 s".into();
+        assert_eq!(
+            pipe_notes(Some("mac"), &finished(i, None)),
+            ["loomtty: [mac] k3f9a2b8c1d0 timed out: timed out after 10 s"]
+        );
+        let mut i = piped(Some(RunEnd::Exited), Some(0));
+        i.message = "the output was still open\nsecond line".into();
+        i.truncated = true;
+        assert_eq!(
+            pipe_notes(None, &finished(i, None)),
+            [
+                "loomtty: [local] k3f9a2b8c1d0 exit 0: the output was still open",
+                "loomtty: second line",
+                "loomtty: [local] k3f9a2b8c1d0 output over 64 MiB per stream was dropped",
+            ]
+        );
+        let mut refused = piped(Some(RunEnd::StartFailed), None);
+        refused.id = String::new();
+        refused.message = "program \"x\" was not found in PATH".into();
+        assert_eq!(
+            pipe_notes(Some("mac"), &finished(refused, None)),
+            ["loomtty: [mac] failed to start: program \"x\" was not found in PATH"]
+        );
+        let lost = HostOutcome::Finished(Box::new(Finished {
+            info: piped(Some(RunEnd::Exited), Some(0)),
+            changed_files: vec![],
+            output: None,
+            output_error: Some("closed".into()),
+            pipe: None,
+        }));
+        assert_eq!(
+            pipe_notes(Some("mac"), &lost),
+            [
+                "loomtty: [mac] k3f9a2b8c1d0 the output could not be read (closed); to read it: \
+                 loomtty runs log mac:k3f9a2b8c1d0"
+            ]
+        );
+        let failed = HostOutcome::Failed {
+            id: None,
+            message: "the server at mac is loomtty 0.4.0; --pipe needs 0.5.0 or newer".into(),
+        };
+        assert_eq!(
+            pipe_notes(Some("mac"), &failed),
+            [
+                "loomtty: [mac] error: the server at mac is loomtty 0.4.0; --pipe needs 0.5.0 or newer"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pipe_run_lists_as_pipe() {
+        let mut i = info(ID, Some(RunEnd::Exited), Some(0));
+        i.streams = Some(loom_protocol::message::RunStreams {
+            stdout_bytes: 41,
+            stderr_bytes: 0,
+        });
+        let mut out = Vec::new();
+        write_list(&mut out, std::slice::from_ref(&i), &|ms| format!("t{ms}")).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.lines().nth(1).unwrap().contains(" pipe "), "{text}");
+        assert_eq!(
+            info_json(&i)["pipe"],
+            serde_json::json!({"stdout_bytes": 41, "stderr_bytes": 0})
+        );
+        assert_eq!(
+            info_json(&info(ID, None, None))["pipe"],
+            serde_json::Value::Null
+        );
     }
 }

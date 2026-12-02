@@ -81,7 +81,8 @@ export type ClientMessage =
   | { tag: "RunStop"; id: string }
   | { tag: "RunWait"; id: string }
   | { tag: "RelayOpen"; host: string; port: number; sshPort: number }
-  | { tag: "RelayClose" };
+  | { tag: "RelayClose" }
+  | { tag: "RunPipeRead"; id: string; stream: RunStream; offset: bigint; maxBytes: number };
 
 export interface ColumnState {
   tiles: (TileState)[];
@@ -189,6 +190,7 @@ export interface RunInfo {
   outputLines: bigint;
   truncated: boolean;
   message: string;
+  streams: (RunStreams | null);
 }
 
 export type RunLogRange =
@@ -202,6 +204,7 @@ export interface RunSpec {
   session: string;
   timeoutMs: (bigint | null);
   tree: (RunTree | null);
+  pipe: (boolean | null);
 }
 
 export type RunState =
@@ -210,6 +213,15 @@ export type RunState =
   | { tag: "Draining" }
   | { tag: "Finishing" }
   | { tag: "Finished" };
+
+export type RunStream =
+  | { tag: "Stdout" }
+  | { tag: "Stderr" };
+
+export interface RunStreams {
+  stdoutBytes: bigint;
+  stderrBytes: bigint;
+}
 
 export interface RunTree {
   repo: string;
@@ -256,7 +268,8 @@ export type ServerMessage =
   | { tag: "RunList"; runs: (RunInfo)[] }
   | { tag: "RunLogChunk"; id: string; offset: bigint; nextOffset: bigint; data: string; eof: boolean; running: boolean }
   | { tag: "RunStopReply"; id: string; stopped: boolean }
-  | { tag: "RelayReady"; version: number };
+  | { tag: "RelayReady"; version: number }
+  | { tag: "RunPipeChunk"; id: string; stream: RunStream; offset: bigint; data: Uint8Array; eof: boolean };
 
 export interface SessionDetailInfo {
   name: string;

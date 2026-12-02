@@ -409,3 +409,45 @@ fn prepare_run_command_resolves_an_absolute_program() {
         Err(RunSpawnError::ProgramNotFound { .. })
     ));
 }
+
+#[test]
+fn a_piped_child_writes_stdout_and_stderr_apart() {
+    use std::io::Read;
+    let dir = TempDir::new("pipe");
+    #[cfg(windows)]
+    let argv: Vec<String> = [
+        "cmd",
+        "/d",
+        "/c",
+        "echo out& echo err 1>&2& echo %LOOM_PIPE_T%& exit 4",
+    ]
+    .map(String::from)
+    .to_vec();
+    #[cfg(not(windows))]
+    let argv: Vec<String> = [
+        "/bin/sh",
+        "-c",
+        "echo out; echo err >&2; echo $LOOM_PIPE_T; exit 4",
+    ]
+    .map(String::from)
+    .to_vec();
+    let env = vec![("LOOM_PIPE_T".to_string(), "v1".to_string())];
+    let command = prepare_run_command(&argv, dir.path(), &env).unwrap();
+    let mut tree = spawn_piped(&command).unwrap();
+    let mut out = tree.child_mut().stdout.take().unwrap();
+    let mut err = tree.child_mut().stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        err.read_to_end(&mut s).unwrap();
+        s
+    });
+    let mut stdout = Vec::new();
+    out.read_to_end(&mut stdout).unwrap();
+    let stderr = reader.join().unwrap();
+    let status = tree.child_mut().wait().unwrap();
+    assert_eq!(status.code(), Some(4));
+    let stdout = String::from_utf8(stdout).unwrap().replace("\r\n", "\n");
+    let stderr = String::from_utf8(stderr).unwrap().replace("\r\n", "\n");
+    assert_eq!(stdout, "out\nv1\n");
+    assert_eq!(stderr.trim_end(), "err");
+}

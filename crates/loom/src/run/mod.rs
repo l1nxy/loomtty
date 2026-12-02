@@ -6,7 +6,8 @@
 //! caller's side: argument checks, resolving hosts, the `--tree` snapshot
 //! and push ([`tree`]), the Mutagen sync ([`mutagen`]), one connection per
 //! host held open for the whole run ([`conv`] over [`crate::rpc`]), and
-//! the output ([`render`]).
+//! the output ([`render`]). A `--pipe` run's output is written back as
+//! the program wrote it ([`write_raw`]).
 
 mod conv;
 mod mutagen;
@@ -15,14 +16,14 @@ mod render;
 mod tree;
 
 use crate::cli::{RunArgs, RunsCommand};
-use crate::rpc::{self, Conversation, ExchangeError, RUN, RUN_WAIT, SshTarget, Target};
+use crate::rpc::{self, Conversation, ExchangeError, RUN, RUN_PIPE, RUN_WAIT, SshTarget, Target};
 use conv::OutputMode;
 use loom_config::config::LoomConfig;
 use loom_config::schema::{RemoteHostConfig, RunRepoConfig};
-use loom_protocol::message::{ClientMessage, RunSpec, RunTree, ServerMessage};
+use loom_protocol::message::{ClientMessage, RunSpec, RunStream, RunTree, ServerMessage};
 use loom_session::run::{RUN_DEFAULT_TAIL_LINES, validate_run_id, validate_tree_cwd};
 pub(crate) use render::EXIT_LOOMTTY;
-use render::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome};
+use render::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, HostOutcome, PipeOutput};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -257,6 +258,7 @@ pub(crate) fn plan(
                 session: session.clone(),
                 timeout_ms,
                 tree,
+                pipe: args.pipe.then_some(true),
             },
             push,
             sync: None,
@@ -420,7 +422,9 @@ async fn run_host(
             Err(message) => return HostOutcome::Failed { id: None, message },
         }
     }
-    let mut conv = match Conversation::connect(&host.target, &RUN).await {
+    let pipe = plan.spec.is_pipe();
+    let proto = if pipe { &RUN_PIPE } else { &RUN };
+    let mut conv = match Conversation::connect(&host.target, proto).await {
         Ok(c) => c,
         Err(message) => return HostOutcome::Failed { id: None, message },
     };
@@ -434,7 +438,10 @@ async fn run_host(
         mode,
         Some(start_timeout(&host.target)),
         move |id| {
-            eprintln!("[{started_label}] started {id}");
+            // With --pipe stderr is the program's own.
+            if !pipe {
+                eprintln!("[{started_label}] started {id}");
+            }
             if let Ok(mut s) = started_slots.lock() {
                 s[index] = Slot::Started(id.to_string());
             }
@@ -523,6 +530,9 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
         Ok(h) => h,
         Err(e) => return fail(&e),
     };
+    if args.pipe && hosts.len() > 1 {
+        return fail("--pipe runs on one host at a time");
+    }
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => return fail(&format!("cannot read the current directory: {e}")),
@@ -595,7 +605,15 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
     };
 
     let code = render::combined_exit_code(outcomes.iter().map(render::outcome_exit_code));
-    let written = if args.json {
+    let written = if args.pipe {
+        let (name, outcome) = (names[0].as_deref(), &outcomes[0]);
+        match outcome {
+            HostOutcome::Started { id } => {
+                emit(|out| writeln!(out, "{}", render::address(name, id)))
+            }
+            _ => emit_pipe(name, outcome),
+        }
+    } else if args.json {
         let array: Vec<serde_json::Value> = names
             .iter()
             .zip(&outcomes)
@@ -706,6 +724,65 @@ pub(crate) fn load_config_or_exit(code: i32) -> LoomConfig {
     }
 }
 
+/// A `--pipe` run's result: its stdout and stderr as they were written,
+/// then loomtty's own notes on stderr.
+fn emit_pipe(host: Option<&str>, outcome: &HostOutcome) -> CmdResult<()> {
+    if let HostOutcome::Finished(f) = outcome
+        && let Some(pipe) = &f.pipe
+    {
+        write_raw(RunStream::Stdout, &pipe.stdout)
+            .map_err(|e| format!("cannot write to stdout: {e}"))?;
+        write_raw(RunStream::Stderr, &pipe.stderr)
+            .map_err(|e| format!("cannot write to stderr: {e}"))?;
+    }
+    for note in render::pipe_notes(host, outcome) {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
+/// Write `bytes` to this process's stdout or stderr exactly as they are.
+/// On Windows the handle is written directly: Rust's own writer refuses
+/// bytes that are not UTF-8 when the handle is a console.
+fn write_raw(stream: RunStream, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        io::stdout().flush()?;
+        let handle = match stream {
+            RunStream::Stdout => io::stdout().as_raw_handle(),
+            RunStream::Stderr => io::stderr().as_raw_handle(),
+        };
+        if handle.is_null() {
+            // No such handle (a GUI-subsystem parent gave none).
+            return Ok(());
+        }
+        // SAFETY: the handle is this process's own standard handle; it is
+        // borrowed for the write and never closed (`ManuallyDrop`).
+        let mut file =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+        file.write_all(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        match stream {
+            RunStream::Stdout => {
+                let mut out = io::stdout().lock();
+                out.write_all(bytes)?;
+                out.flush()
+            }
+            RunStream::Stderr => {
+                let mut err = io::stderr().lock();
+                err.write_all(bytes)?;
+                err.flush()
+            }
+        }
+    }
+}
+
 fn fail(message: &str) -> i32 {
     eprintln!("error: {message}");
     EXIT_LOOMTTY
@@ -778,7 +855,7 @@ fn runs_inner(sub: RunsCommand, saved: &[RemoteHostConfig]) -> CmdResult<i32> {
             } else {
                 OutputMode::Tail(tail.unwrap_or(RUN_DEFAULT_TAIL_LINES))
             };
-            runs_log(&host, &id, mode)
+            runs_log(&host, &id, mode, tail.is_some())
         }
         RunsCommand::Stop { address } => {
             let (host, id) = resolve_address(&address, saved)?;
@@ -818,15 +895,17 @@ fn runs_inner(sub: RunsCommand, saved: &[RemoteHostConfig]) -> CmdResult<i32> {
             } else {
                 OutputMode::Tail(tail.unwrap_or(RUN_DEFAULT_TAIL_LINES))
             };
-            runs_wait(&host, &id, mode, json)
+            let plain = !json && !all && tail.is_none();
+            runs_wait(&host, &id, mode, json, plain)
         }
     }
 }
 
 /// `runs wait`: wait for `RunFinished` on one connection, read the output
 /// and print it, with the exit code, as `run` would have. Ctrl+C only
-/// disconnects.
-fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool) -> CmdResult<i32> {
+/// disconnects. `plain`: none of `--json`, `--tail`, `--all` was given,
+/// which a `--pipe` run needs.
+fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool, plain: bool) -> CmdResult<i32> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -910,6 +989,18 @@ fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool) -> CmdResult<i
         return Ok(EXIT_LOOMTTY);
     };
     let name = host.name.as_deref();
+    if let HostOutcome::Finished(f) = &outcome
+        && f.info.streams.is_some()
+    {
+        if !plain {
+            return Ok(fail(&format!(
+                "{address} ran with --pipe: --json, --tail and --all do not apply; \
+                 run `loomtty runs wait {address}` without them"
+            )));
+        }
+        emit_pipe(name, &outcome)?;
+        return Ok(render::outcome_exit_code(&outcome));
+    }
     if json {
         let array = [render::host_json(name, &outcome)];
         emit(|out| {
@@ -923,19 +1014,71 @@ fn runs_wait(host: &Host, id: &str, mode: OutputMode, json: bool) -> CmdResult<i
 }
 
 /// `runs log`: the tail in one request, or the whole log in chunks
-/// printed as they arrive, all on one connection.
-fn runs_log(host: &Host, id: &str, mode: OutputMode) -> CmdResult<i32> {
+/// printed as they arrive, all on one connection. A `--pipe` run's two
+/// streams are written whole to stdout and stderr (`tail_given` is an
+/// error for one).
+fn runs_log(host: &Host, id: &str, mode: OutputMode, tail_given: bool) -> CmdResult<i32> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the I/O runtime: {e}"))?;
     rt.block_on(async {
         let mut conv = Conversation::connect(&host.target, &RUN).await?;
-        if let Err(e) = rpc::within(Some(request_timeout(&host.target)), conv.handshake()).await {
-            return Err(conv.fail(e).await);
+        let limit = Some(request_timeout(&host.target));
+        // Which kind of run it is (a 0.4 server has only pane runs).
+        let query = ClientMessage::RunQuery {
+            id: Some(id.to_string()),
+            limit: 1,
+        };
+        let asked = rpc::within(limit, async {
+            conv.handshake().await?;
+            conv.send(&query).await?;
+            conv.recv().await
+        })
+        .await;
+        let streams = match asked {
+            Ok(ServerMessage::RunList { runs }) => runs.into_iter().next().and_then(|r| r.streams),
+            Ok(ServerMessage::Error { message }) => {
+                conv.close().await;
+                return Err(server_error(host, &message));
+            }
+            Ok(other) => {
+                conv.close().await;
+                return Err(format!("unexpected reply from the server: {other:?}"));
+            }
+            Err(e) => return Err(conv.fail(e).await),
+        };
+        if let Some(streams) = streams {
+            if tail_given {
+                conv.close().await;
+                return Err(format!(
+                    "{} ran with --pipe: --tail does not apply; its whole output is printed \
+                     without it",
+                    host.address(id)
+                ));
+            }
+            let read = conv::read_pipes(&mut conv, id, limit, |stream| match stream {
+                RunStream::Stdout => streams.stdout_bytes,
+                RunStream::Stderr => streams.stderr_bytes,
+            })
+            .await;
+            return match read {
+                Ok(Ok(PipeOutput { stdout, stderr })) => {
+                    conv.close().await;
+                    write_raw(RunStream::Stdout, &stdout)
+                        .map_err(|e| format!("cannot write to stdout: {e}"))?;
+                    write_raw(RunStream::Stderr, &stderr)
+                        .map_err(|e| format!("cannot write to stderr: {e}"))?;
+                    Ok(EXIT_OK)
+                }
+                Ok(Err(message)) => {
+                    conv.close().await;
+                    Err(server_error(host, &message))
+                }
+                Err(e) => Err(conv.fail(e).await),
+            };
         }
         let stdout = io::stdout();
-        let limit = Some(request_timeout(&host.target));
         let result = conv::read_log_with(&mut conv, id, mode, limit, |data| {
             let mut lock = stdout.lock();
             lock.write_all(data.as_bytes())
@@ -1275,6 +1418,18 @@ mod tests {
         apply_syncs(&mut plans, &sessions, elsewhere, None, &mut |_, _| None);
         assert_eq!(plans[0].spec.cwd, None);
         assert_eq!(plans[0].sync, None);
+    }
+
+    #[test]
+    fn pipe_is_sent_only_when_asked_for() {
+        let s = saved();
+        let a = args(&["--on", "mac", "--pipe", "--", "git", "rev-parse", "HEAD"]);
+        let plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), Path::new("/"), None).unwrap();
+        assert_eq!(plans[0].spec.pipe, Some(true));
+        let a = args(&["--on", "mac", "--", "ls"]);
+        let plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), Path::new("/"), None).unwrap();
+        // Not encoded at all, so a 0.4 server takes the spec.
+        assert_eq!(plans[0].spec.pipe, None);
     }
 
     #[test]

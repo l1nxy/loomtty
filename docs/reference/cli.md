@@ -283,7 +283,8 @@ literally. For a pipeline or `&&`, run a shell explicitly
 | `--name <tree>` | current branch | With `--tree`: the tree name. The default is the branch name with `/` replaced by `-` (`detached` on a detached HEAD). It must match `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, contain no `..`, not end in `.` or `.lock`, and not be a Windows device name; a branch that gives an invalid name needs `--name`. |
 | `--repo <name>` | repository directory name | With `--tree`: which `[remote.hosts.repos.<name>]` entry to use. |
 | `--allow-large` | off | With `--tree`: also send untracked files over 50 MiB. |
-| `--cwd <dir>` | see description | Working directory. Without `--tree`: an existing directory on the host (default: the current directory for `local`, the server's choice elsewhere); a missing directory fails the start. With `--tree`: a relative path inside the build directory, no `..` (default: the current directory's path relative to the repository root). |
+| `--cwd <dir>` | see description | Working directory. Without `--tree`: an existing directory on the host (default: the current directory for `local`; elsewhere the directory a Mutagen session syncs the current one to, else the server's choice); a missing directory fails the start. With `--tree`: a relative path inside the build directory, no `..` (default: the current directory's path relative to the repository root). |
+| `--no-sync` | off | Do not look for a Mutagen session (see below): no flush before the run, no working directory derived from the current one. |
 | `--env K=V` | — | An environment variable for the command; repeatable. With `--tree` the host's `repos.<name>.env` comes first, then these. |
 | `--session <name>` | `[run] session` (`jobs`) | The session the pane opens in. A session other than the default must already exist. |
 | `--timeout <secs>` | none | Stop the command (its whole process tree) after this many seconds: 1 to 604800 (one week). |
@@ -303,6 +304,30 @@ keeps running, and loomtty prints how to pick it up again:
 ```
 
 The same lines are printed when the connection drops after the start.
+
+**Mutagen.** For a host other than `local`, without `--tree` and
+`--no-sync`, loomtty reads Mutagen's sessions (`mutagen sync list`, with
+`MUTAGEN_DISABLE_AUTOSTART=1`) and uses those with one local and one ssh end
+on that host. The ssh end is that host when its name equals the entry's
+`name`, its `host` without `user@`, or when `ssh -G` gives both the same
+`hostname` and `port`.
+
+- Without `--cwd`, a current directory inside a session's local root runs in
+  the matching directory below its remote root (the longest root wins; a
+  remote root relative to the home directory is not mapped).
+- When the working directory (derived or `--cwd`) is inside a session's
+  remote root, loomtty runs `mutagen sync flush` on that session first and
+  prints `[HOST] mutagen NAME synced; running in DIR` (or just `synced` with
+  `--cwd`) on stderr. A paused session or a failed flush (or one over 120 s)
+  stops that host's run with `125`; a session with conflicts gets a warning.
+- No `mutagen` program, no running daemon or no matching session: nothing
+  changes.
+
+**Git Bash.** On Windows, under Git Bash (`MSYSTEM` set), an argument for a
+run on another host that starts with the Git install directory (from
+`EXEPATH`), such as `C:/Program Files/Git/Users/me/repo`, gets a note on
+stderr saying Git Bash rewrote `/Users/me/repo`. The argument is passed on
+unchanged. `MSYS_NO_PATHCONV=1` turns the rewriting (and the note) off.
 
 **Output.** After every host has finished, one block per host, in `--on`
 order:

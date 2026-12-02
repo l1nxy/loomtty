@@ -88,6 +88,40 @@ Good to know:
   `CARGO_TARGET_DIR` in the host's `env`) is fine for Cargo, which locks it,
   but not for tools that do not.
 
+## Directories synced with Mutagen
+
+If you keep a copy of a project in sync with another machine through
+[Mutagen](https://mutagen.io), run from inside your local copy and leave out
+`--cwd`:
+
+```bash
+cd ~/dev/myproject/crates/app
+loomtty run --on build -- cargo test
+# [build] mutagen myproject synced; running in D:/work/myproject/crates/app
+```
+
+Before a run on another host without `--tree`, loomtty asks Mutagen for its
+sync sessions (`mutagen sync list`):
+
+- **Working directory.** Without `--cwd`, if the current directory is inside
+  the local end of a session whose other end is on that host, the command
+  runs in the matching directory there. With several matches the session with
+  the longest root wins. A session whose remote path is relative to the home
+  directory is not used for this.
+- **Sync first.** When the directory the command runs in (derived, or given
+  with `--cwd`) is inside such a session's remote root, loomtty runs
+  `mutagen sync flush` on it first, so the host has your latest edits. If the
+  flush fails (session paused, host unreachable, over 120 s) the run does not
+  start and loomtty exits with `125`. A session with conflicts gets a warning,
+  and the run goes ahead.
+- **Matching the host.** Mutagen names an ssh host; it is the same machine as
+  a `[[remote.hosts]]` entry when it equals the entry's `name`, its `host`
+  without `user@`, or when `ssh -G` resolves both to the same host name and
+  port.
+- `--no-sync` skips all of this. Without a `mutagen` program, a running
+  Mutagen daemon (loomtty does not start it) or a matching session, `run`
+  behaves as it would without Mutagen.
+
 ## Limits
 
 - **The command's environment comes from the server.** The command inherits
@@ -115,6 +149,12 @@ Good to know:
 - **Scripts from Windows.** A new, untracked script created on Windows arrives
   without its execute bit on macOS or Linux (Windows has none to send): run it
   as `sh script.sh`, or commit it with `git update-index --chmod=+x`.
+- **Git Bash paths.** Git Bash rewrites an argument like `/Users/me/repo`
+  into `C:/Program Files/Git/Users/me/repo` before loomtty starts. For a run
+  on another host loomtty prints a note when it sees such an argument (in
+  `--cwd` or after `--`), but leaves it as it is: on a Windows host it may be
+  what you meant. Set `MSYS_NO_PATHCONV=1`, or run from PowerShell, to pass
+  POSIX paths through unchanged.
 - **Size.** `--tail N` returns at most 512 KiB; use `runs log ID --all` for
   the whole log.
 - **Clients older than 0.4.0** connected to a 0.4.0 server do not see the

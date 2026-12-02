@@ -18,8 +18,8 @@ The run belongs to the server: losing the connection does not stop it.
 
 ```sh
 loomtty run [--on HOST[,HOST...]] [--tree] [--name TREE] [--repo NAME]
-            [--allow-large] [--cwd DIR] [--env K=V]... [--session NAME]
-            [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
+            [--allow-large] [--cwd DIR] [--no-sync] [--env K=V]...
+            [--session NAME] [--timeout SECS] [--no-wait] [--tail LINES | --all] [--json]
             -- PROGRAM [ARG...]
 loomtty runs ls   [HOST] [-n 20] [--json]
 loomtty runs log  [HOST:]ID [--tail N | --all]
@@ -38,6 +38,20 @@ loomtty runs stop [HOST:]ID
   parallel and reports each.
 - You changed code here and want it built there: `--tree` sends the working
   tree; no commit, no copying, no sync tool.
+
+## Mutagen-synced directories
+
+If your working directory is synced to the host by Mutagen, run from inside
+it and leave out `--cwd`: loomtty finds the session (`mutagen sync list`),
+flushes it, and runs in the matching remote directory. stderr says so:
+`[build] mutagen myproj synced; running in D:/work/myproj/crates/x`.
+
+- No need to run `mutagen sync flush` yourself; with `--cwd` inside the
+  session's remote root the flush still happens.
+- A paused session or a failed flush stops the run with 125 (the code did not
+  arrive). Fix the session, or pass `--no-sync` to run on what is there.
+- No line on stderr means no session matched: the command runs in the
+  server's default directory unless you pass `--cwd`.
 
 ## Passing the command
 
@@ -70,6 +84,9 @@ loomtty runs stop [HOST:]ID
 - A new script created on Windows arrives without its execute bit on
   macOS / Linux: run it as `sh script.sh`.
 - `--tail N` returns at most 512 KiB.
+- From Git Bash on Windows, POSIX paths in arguments are rewritten to
+  `C:/Program Files/Git/...` before loomtty sees them; loomtty prints a note
+  when it spots one. Set `MSYS_NO_PATHCONV=1` for remote POSIX paths.
 
 ## Reading the result
 

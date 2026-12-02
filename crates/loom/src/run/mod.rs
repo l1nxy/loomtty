@@ -4,10 +4,13 @@
 //!
 //! The server owns the run (pane, log, record); this module is the
 //! caller's side: argument checks, resolving hosts, the `--tree` snapshot
-//! and push ([`tree`]), one connection per host held open for the whole
-//! run ([`conv`] over [`crate::rpc`]), and the output ([`render`]).
+//! and push ([`tree`]), the Mutagen sync ([`mutagen`]), one connection per
+//! host held open for the whole run ([`conv`] over [`crate::rpc`]), and
+//! the output ([`render`]).
 
 mod conv;
+mod mutagen;
+mod pathconv;
 mod render;
 mod tree;
 
@@ -142,6 +145,8 @@ pub(crate) struct HostPlan {
     pub spec: RunSpec,
     /// `--tree`: what to push before starting.
     pub push: Option<tree::Push>,
+    /// The Mutagen session to flush before starting.
+    pub sync: Option<mutagen::Sync>,
 }
 
 /// Where `--tree` comes from, found before anything is written.
@@ -253,9 +258,36 @@ pub(crate) fn plan(
                 tree,
             },
             push,
+            sync: None,
         });
     }
     Ok(plans)
+}
+
+/// Point each remote plan at the Mutagen session that syncs its working
+/// directory, if any: without `--cwd` the current directory `cwd` is
+/// mapped to the remote one. `resolve` is `ssh -G` (see
+/// [`mutagen::find`]).
+fn apply_syncs(
+    plans: &mut [HostPlan],
+    sessions: &[mutagen::Session],
+    cwd: &Path,
+    cwd_arg: Option<&str>,
+    resolve: &mut impl FnMut(&str, Option<u16>) -> Option<mutagen::HostPort>,
+) {
+    let local = cwd.to_string_lossy();
+    for p in plans {
+        let Target::Ssh(target) = &p.host.target else {
+            continue;
+        };
+        let Some(sync) = mutagen::find(sessions, target, &local, cwd_arg, resolve) else {
+            continue;
+        };
+        if let Some(dir) = &sync.derived_cwd {
+            p.spec.cwd = Some(dir.clone());
+        }
+        p.sync = Some(sync);
+    }
 }
 
 /// Find the repository and the names `--tree` uses.
@@ -380,6 +412,13 @@ async fn run_host(
             };
         }
     }
+    if let Some(sync) = &plan.sync {
+        match mutagen::sync_before_run(&label, sync, mutagen::flush).await {
+            Ok(lines) => lines.iter().for_each(|l| eprintln!("{l}")),
+            // Running on code that did not arrive is worse than not running.
+            Err(message) => return HostOutcome::Failed { id: None, message },
+        }
+    }
     let mut conv = match Conversation::connect(&host.target, &RUN).await {
         Ok(c) => c,
         Err(message) => return HostOutcome::Failed { id: None, message },
@@ -486,9 +525,22 @@ async fn run_async(args: RunArgs, saved: Vec<RemoteHostConfig>) -> i32 {
         Ok(d) => d,
         Err(e) => return fail(&format!("cannot read the current directory: {e}")),
     };
+    let remote = hosts.iter().any(|h| matches!(h.target, Target::Ssh(_)));
+    if remote {
+        let values = args.cwd.iter().chain(&args.argv).map(String::as_str);
+        for note in pathconv::notes_from_env(values) {
+            eprintln!("{note}");
+        }
+    }
+    let sessions = if remote && !args.tree && !args.no_sync {
+        mutagen::list().await
+    } else {
+        Vec::new()
+    };
     let (plans, root) = {
         let args = args.clone();
-        let prepared = tokio::task::spawn_blocking(move || prepare(&args, &hosts, &cwd)).await;
+        let prepared =
+            tokio::task::spawn_blocking(move || prepare(&args, &hosts, &cwd, &sessions)).await;
         match prepared {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => return fail(&e),
@@ -601,14 +653,26 @@ async fn interrupted(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Resolve the plan, snapshot and set the commit (blocking: runs git).
+/// Resolve the plan, then either find the Mutagen sessions (blocking:
+/// runs `ssh -G`) or snapshot and set the commit (blocking: runs git).
 fn prepare(
     args: &RunArgs,
     hosts: &[Host],
     cwd: &Path,
+    sessions: &[mutagen::Session],
 ) -> CmdResult<(Vec<HostPlan>, Option<PathBuf>)> {
     if !args.tree {
-        return Ok((plan(args, hosts, cwd, None)?, None));
+        let mut plans = plan(args, hosts, cwd, None)?;
+        let mut resolved: BTreeMap<(String, Option<u16>), Option<mutagen::HostPort>> =
+            BTreeMap::new();
+        let mut resolve = |dest: &str, port: Option<u16>| {
+            resolved
+                .entry((dest.to_string(), port))
+                .or_insert_with(|| mutagen::ssh_resolve(dest, port))
+                .clone()
+        };
+        apply_syncs(&mut plans, sessions, cwd, args.cwd.as_deref(), &mut resolve);
+        return Ok((plans, None));
     }
     let source = tree_source(args, cwd)?;
     // Every check (hosts, repo entries, cwd) before any object is written.
@@ -1046,6 +1110,51 @@ mod tests {
         let a = args(&["--on", "build", "--tree", "--", "ls"]);
         let err = tree_source(&a, &root).unwrap_err();
         assert!(err.contains("pass --name"), "{err}");
+    }
+
+    #[test]
+    fn a_mutagen_session_sets_the_remote_directory() {
+        let s = saved();
+        let sessions = mutagen::parse_sessions(
+            r#"[{"identifier":"sync_p","name":"proj",
+                 "alpha":{"protocol":"local","path":"/home/me/proj"},
+                 "beta":{"protocol":"ssh","host":"build.example","path":"D:/w/proj"}}]"#,
+        );
+        let mut no_resolve = |_: &str, _: Option<u16>| -> Option<mutagen::HostPort> {
+            panic!("matched by the host name")
+        };
+        let a = args(&["--on", "build,local", "--", "cargo", "test"]);
+        let here = Path::new("/home/me/proj/crates/x");
+        let mut plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), here, None).unwrap();
+        apply_syncs(&mut plans, &sessions, here, None, &mut no_resolve);
+        assert_eq!(plans[0].spec.cwd.as_deref(), Some("D:/w/proj/crates/x"));
+        let sync = plans[0].sync.as_ref().unwrap();
+        assert_eq!(sync.session.identifier, "sync_p");
+        assert_eq!(sync.derived_cwd.as_deref(), Some("D:/w/proj/crates/x"));
+        // This machine runs where it was typed.
+        assert_eq!(plans[1].spec.cwd.as_deref(), Some("/home/me/proj/crates/x"));
+        assert_eq!(plans[1].sync, None);
+
+        // --cwd stays as given; the session is still flushed.
+        let a = args(&["--on", "build", "--cwd", "D:/w/proj/sub", "--", "ls"]);
+        let mut plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), here, None).unwrap();
+        apply_syncs(
+            &mut plans,
+            &sessions,
+            here,
+            a.cwd.as_deref(),
+            &mut no_resolve,
+        );
+        assert_eq!(plans[0].spec.cwd.as_deref(), Some("D:/w/proj/sub"));
+        assert_eq!(plans[0].sync.as_ref().unwrap().derived_cwd, None);
+
+        // Outside every session: as before.
+        let a = args(&["--on", "build", "--", "ls"]);
+        let elsewhere = Path::new("/tmp");
+        let mut plans = plan(&a, &resolve_hosts(&a.on, &s).unwrap(), elsewhere, None).unwrap();
+        apply_syncs(&mut plans, &sessions, elsewhere, None, &mut |_, _| None);
+        assert_eq!(plans[0].spec.cwd, None);
+        assert_eq!(plans[0].sync, None);
     }
 
     #[test]

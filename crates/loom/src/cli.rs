@@ -332,9 +332,14 @@ pub struct RunArgs {
     /// Working directory: an existing directory on the host, or with
     /// --tree a relative path inside the build directory (default: the
     /// current directory; with --tree its path relative to the repository
-    /// root; on another host without --tree: the server's choice)
+    /// root; on another host without --tree: the directory a Mutagen
+    /// session syncs the current one to, else the server's choice)
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
+    /// On another host: do not look for a Mutagen session (no flush
+    /// before the run, no working directory derived from the current one)
+    #[arg(long)]
+    pub no_sync: bool,
     /// Extra environment variable for the command (repeatable)
     #[arg(long = "env", value_name = "K=V", value_parser = parse_env_pair)]
     pub env: Vec<(String, String)>,
@@ -1047,7 +1052,8 @@ mod tests {
             "中文",
         ]);
         assert_eq!(a.on, ["build", "mac"]);
-        assert!(a.tree && a.allow_large && a.json && !a.no_wait && !a.all);
+        assert!(a.tree && a.allow_large && a.json && !a.no_wait && !a.all && !a.no_sync);
+        assert!(parse_run(&["--on", "build", "--no-sync", "--", "make"]).no_sync);
         assert_eq!(a.name.as_deref(), Some("feat-x"));
         assert_eq!(a.repo.as_deref(), Some("proj"));
         assert_eq!(a.cwd.as_deref(), Some("sub"));

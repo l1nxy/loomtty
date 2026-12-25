@@ -297,11 +297,12 @@ pub fn run(cli: CliCommand) -> Result<()> {
         let mut app = App::new(config, session_name);
         app.event_loop_proxy = Some(event_loop.create_proxy());
         app.core.recent_hosts = recent_hosts::load();
-        app.core.remote_config = Some(app::RemoteConnectionConfig {
-            host: host.clone(),
-            port,
-            ssh_port,
-        });
+        app.core
+            .set_connection_target(Some(app::RemoteConnectionConfig {
+                host,
+                port,
+                ssh_port,
+            }));
         // `--transport` applies to every remote connection of this process.
         app.transport_override = transport.and_then(|t| t.parse().ok());
         // Recent-host recording is deferred to connect_remote_session()
@@ -406,14 +407,25 @@ fn resolve_session_launch(cli: CliCommand) -> SessionLaunchChoice {
 }
 
 fn choose_default_session() -> SessionLaunchChoice {
+    choose_local_session(None)
+}
+
+fn choose_local_session(preferred: Option<&str>) -> SessionLaunchChoice {
     let state_dir = loom_protocol::transport::state_dir();
     let saved = loom_session::restore::list_sessions(&state_dir).unwrap_or_default();
-    pick_default_session(
-        &control::query_active_sessions(),
-        read_last_session(),
-        &saved,
-        |name| default_session_candidate(&state_dir, name),
-    )
+    let active = control::query_active_sessions();
+    if let Some(name) = preferred
+        && default_session_candidate(&state_dir, name)
+        && active.iter().chain(&saved).any(|s| s == name)
+    {
+        return SessionLaunchChoice {
+            session_name: name.to_string(),
+            remembers_last_session: true,
+        };
+    }
+    pick_default_session(&active, read_last_session(), &saved, |name| {
+        default_session_candidate(&state_dir, name)
+    })
 }
 
 /// The most recent running session (`active`, without ephemeral ones),

@@ -410,6 +410,19 @@ impl ApplicationHandler for App {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        if let Some(rx) = &self.pending_local_attach {
+            match rx.try_recv() {
+                Ok(name) => {
+                    self.pending_local_attach = None;
+                    self.attach_local_session(name);
+                    self.schedule_redraw();
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.pending_local_attach = None
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
         // Woken by EventLoopProxy from a background thread. Could be the
         // reader thread (server events) or the wallpaper-decode worker;
         // both share the `()` event type, so just check both. Either

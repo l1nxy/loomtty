@@ -302,6 +302,8 @@ pub enum PaletteEntryKind {
     },
     /// Kill a session on the current slot (remote kill not supported via palette).
     KillSession(String),
+    /// Attach to the local daemon from a remote-only window.
+    ConnectLocal,
     /// A configured remote host — selecting it triggers session probing.
     RemoteHost {
         name: String,
@@ -470,6 +472,12 @@ pub struct RemoteConnectionConfig {
     pub host: String,
     pub port: u16,
     pub ssh_port: u16,
+}
+
+impl RemoteConnectionConfig {
+    pub fn slot_id(&self) -> String {
+        format!("remote:{}:{}", self.host, self.port)
+    }
 }
 
 /// A remote host the user previously connected to. Persisted across runs so

@@ -301,7 +301,8 @@ impl App {
                 let kind = match &entry.kind {
                     super::PaletteEntryKind::SectionHeader(_) => 0u8,
                     super::PaletteEntryKind::Action(_) => 1,
-                    super::PaletteEntryKind::GoToSession { .. } => 2,
+                    super::PaletteEntryKind::GoToSession { .. }
+                    | super::PaletteEntryKind::ConnectLocal => 2,
                     super::PaletteEntryKind::KillSession(_) => 3,
                     super::PaletteEntryKind::RemoteHost { .. } => 4,
                     super::PaletteEntryKind::RemoteSession { .. } => 5,

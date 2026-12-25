@@ -99,6 +99,7 @@ impl PaletteComponent {
                     }
                     super::super::PaletteEntryKind::Action(_) => PaletteRowStyle::Action,
                     super::super::PaletteEntryKind::GoToSession { .. }
+                    | super::super::PaletteEntryKind::ConnectLocal
                     | super::super::PaletteEntryKind::KillSession(_) => PaletteRowStyle::Session,
                     super::super::PaletteEntryKind::RemoteHost { .. } => {
                         PaletteRowStyle::RemoteHost

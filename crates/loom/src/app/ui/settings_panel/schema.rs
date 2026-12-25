@@ -1186,6 +1186,7 @@ pub fn display_value(field: SettingsField, c: &LoomConfig) -> String {
 
 /// Absolute input from a native number field / stepper. Reject invalid values
 /// before writing, using the same bounds as the cross-platform settings UI.
+#[cfg(target_os = "macos")]
 pub fn set_number(field: SettingsField, c: &mut LoomConfig, value: f64) -> Result<bool, String> {
     if !value.is_finite() {
         return Err("Enter a finite number.".into());

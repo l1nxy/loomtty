@@ -2234,8 +2234,9 @@ impl App {
                 self.ime_input_anchor(&offset_tiles, cache_cell_width, cache_cell_height)
         {
             let area = loom_app::app::ImeCursorArea {
-                x: x as i32,
-                y: y as i32,
+                // The preedit panel snaps to the nearest physical pixel.
+                x: x.round() as i32,
+                y: y.round() as i32,
                 width: cache_cell_width.into(),
                 height: cache_cell_height.into(),
                 scale: window.scale_factor(),
@@ -2606,7 +2607,11 @@ mod tests {
                     .iter()
                     .find(|rect| rect.color == [0.15, 0.15, 0.25, 0.95])
                     .unwrap();
-                assert_eq!(preedit.pos, [candidate_anchor.0, candidate_anchor.1]);
+                // Font metrics may be fractional before the UI layout pass.
+                assert_eq!(
+                    preedit.pos,
+                    [candidate_anchor.0.round(), candidate_anchor.1.round()]
+                );
             }
         }
     }

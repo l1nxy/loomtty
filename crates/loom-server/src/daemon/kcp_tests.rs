@@ -340,13 +340,14 @@ const KEY_INTERVAL: Duration = Duration::from_millis(20);
 // `while($true){ Write-Output ('x'*1400); Start-Sleep -Milliseconds 33 }`, encoded
 // so no quoting survives cmd.exe /C.
 const BACKGROUND: &str = "powershell -NoProfile -EncodedCommand dwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAgAFcAcgBpAHQAZQAtAE8AdQB0AHAAdQB0ACAAKAAnAHgAJwAqADEANAAwADAAKQA7ACAAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBNAGkAbABsAGkAcwBlAGMAbwBuAGQAcwAgADMAMwAgAH0A";
-// One producer keeps the intended 1,400-byte load every 33 ms even on
-// busy runners. Starting a tr pipeline and sleep per line can starve the test.
+// Vary the full line so scrolling a filled grid still damages visible cells.
+// Use one producer instead of starting a pipeline per frame on busy runners.
 #[cfg(not(windows))]
 const BACKGROUND: &str = r#"exec python3 -u -c 'import time
-line = "x" * 1400
+n = 0
 while True:
-    print(line)
+    print(chr(65 + n % 26) * 1400)
+    n += 1
     time.sleep(0.033)'"#;
 
 #[cfg(windows)]

@@ -129,7 +129,7 @@ pub fn run_tray(state: Arc<Mutex<Server>>, shutdown: Arc<Notify>, server_exited:
 
     log::info!("tray running");
 
-    loop {
+    run_event_loop(|| {
         // Drain poller results (only update menu on actual successful snapshots)
         while let Ok(snap) = rx.try_recv() {
             let hash = menu::sessions_hash(&snap);
@@ -153,11 +153,21 @@ pub fn run_tray(state: Arc<Mutex<Server>>, shutdown: Arc<Notify>, server_exited:
 
         // Exit if user clicked Quit or server shut down externally (SIGTERM, idle timeout).
         if should_exit || server_exited.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
 
         pump_events();
-    }
+        true
+    });
+}
+
+fn run_event_loop(mut tick: impl FnMut() -> bool) {
+    // We drive AppKit manually, so drain temporary objects on every turn,
+    // including menu rebuilds and the idle nextEvent timeout.
+    #[cfg(target_os = "macos")]
+    while objc2::rc::autoreleasepool(|_| tick()) {}
+    #[cfg(not(target_os = "macos"))]
+    while tick() {}
 }
 
 #[cfg(target_os = "linux")]
@@ -219,6 +229,29 @@ mod tests {
     use loom_term::pane::TerminalColors;
     use std::collections::HashMap;
     use tokio::sync::mpsc;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tray_drains_autoreleased_objects_between_ticks_and_on_exit() {
+        use objc2::rc::{Retained, Weak};
+        use objc2::runtime::NSObject;
+
+        // An outer pool alone would retain every tick's objects until shutdown.
+        objc2::rc::autoreleasepool(|_| {
+            let mut previous = Weak::<NSObject>::default();
+            let mut turns = 0;
+            run_event_loop(|| {
+                assert!(previous.load().is_none());
+                let object = NSObject::new();
+                previous = Weak::new(&object);
+                let _ = Retained::autorelease_ptr(object);
+                turns += 1;
+                turns < 1000
+            });
+            assert_eq!(turns, 1000);
+            assert!(previous.load().is_none());
+        });
+    }
 
     fn test_server() -> Server {
         Server::new("", 8.0, TerminalColors::default())

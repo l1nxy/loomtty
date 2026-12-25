@@ -886,38 +886,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn coalesced_frame_flushes_latest_generation_without_another_notification() {
         use super::run_tick_loop;
-        use crate::daemon::{client::ClientState, server::Server, session::Session};
+        use crate::daemon::{client::CONTROL_RESERVE, server::Server, session::Session};
         use loom_protocol::codec::{self, Frame};
         use loom_term::pane::{Pane, TerminalColors};
-        use std::collections::HashMap;
-        use tokio::sync::{Mutex, mpsc};
+        use tokio::sync::Mutex;
 
         let colors = TerminalColors::default();
         let pane = Pane::new_with_opts(1, 8, 3, "/bin/sh", Some("exec cat"), None).unwrap();
         let mut session = Session::new("frame-pacing-test", "/bin/sh", 0.0, colors.clone());
         session.last_title.insert(1, String::new());
         session.panes.insert(1, pane);
-        let (tx, mut rx) = mpsc::channel(16);
-        let mut client = ClientState {
-            id: 1,
-            tx,
-            damage: HashMap::new(),
-            last_acked_generation: 0,
-            max_input_seq: HashMap::new(),
-            received_input_seq: HashMap::new(),
-            history_sent: HashMap::new(),
-            send_failures: 0,
-            cell_width: 8.0,
-            cell_height: 16.0,
-            viewport_width: 64.0,
-            viewport_height: 48.0,
-            session_name: session.session_name.clone(),
-            last_sent_cursor: HashMap::new(),
-            flow: Default::default(),
-            stall: Default::default(),
-            flow_acked: None,
-            peer_version: loom_protocol::codec::MIN_RUN_VERSION,
-        };
+        // Leave room for data above the writer's reserved control capacity.
+        let (mut client, mut rx) = bare_client(&session.session_name, CONTROL_RESERVE + 1);
         client.damage.entry(1).or_default().mark_full();
         let mut server = Server::new("/bin/sh", 0.0, colors);
         server.session_config.restore_agents = false;
@@ -935,7 +915,10 @@ mod tests {
             interval,
         ));
         notify.notify_one();
-        let first = rx.recv().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("no initial frame")
+            .unwrap();
         assert!(matches!(
             codec::read_frame(&mut first.as_ref()).await.unwrap(),
             Frame::FullPaneSync(_)

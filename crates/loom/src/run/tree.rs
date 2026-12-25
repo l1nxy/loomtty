@@ -384,20 +384,22 @@ pub(crate) fn build_dir(builds: &str, tree: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Run git in `dir` for a test, with a fixed identity and no global
-    /// config, panicking on failure.
-    fn g(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+    // Merges also require an identity, even when they end in a conflict.
+    fn test_git(dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
             .arg("-C")
             .arg(dir)
-            .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
             .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .output()
-            .expect("git runs");
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+        command
+    }
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let out = test_git(dir).args(args).output().expect("git runs");
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -563,13 +565,15 @@ mod tests {
         g(&root, &["checkout", "-q", "main"]);
         std::fs::write(root.join("a.txt"), "main\n").unwrap();
         g(&root, &["commit", "-q", "-am", "main"]);
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&root)
+        let out = test_git(&root)
             .args(["merge", "-q", "other"])
             .output()
             .unwrap();
-        assert!(!out.status.success(), "the merge should conflict");
+        assert!(
+            !out.status.success() && !g(&root, &["ls-files", "--unmerged"]).is_empty(),
+            "expected a merge conflict: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let temp = temp_path(dir.path());
         let err = snapshot_with(&root, false, &temp).unwrap_err();
         assert!(err.contains("unresolved merge conflicts in a.txt"), "{err}");

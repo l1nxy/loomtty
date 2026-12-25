@@ -340,16 +340,14 @@ const KEY_INTERVAL: Duration = Duration::from_millis(20);
 // `while($true){ Write-Output ('x'*1400); Start-Sleep -Milliseconds 33 }`, encoded
 // so no quoting survives cmd.exe /C.
 const BACKGROUND: &str = "powershell -NoProfile -EncodedCommand dwBoAGkAbABlACgAJAB0AHIAdQBlACkAewAgAFcAcgBpAHQAZQAtAE8AdQB0AHAAdQB0ACAAKAAnAHgAJwAqADEANAAwADAAKQA7ACAAUwB0AGEAcgB0AC0AUwBsAGUAZQBwACAALQBNAGkAbABsAGkAcwBlAGMAbwBuAGQAcwAgADMAMwAgAH0A";
-// Use a single producer on macOS. Forking tr and sleep on every frame can
-// starve the relay of test traffic on busy runners.
-#[cfg(target_os = "macos")]
-const BACKGROUND: &str = r#"exec /usr/bin/python3 -u -c 'import time
+// One producer keeps the intended 1,400-byte load every 33 ms even on
+// busy runners. Starting a tr pipeline and sleep per line can starve the test.
+#[cfg(not(windows))]
+const BACKGROUND: &str = r#"exec python3 -u -c 'import time
 line = "x" * 1400
 while True:
     print(line)
     time.sleep(0.033)'"#;
-#[cfg(not(any(windows, target_os = "macos")))]
-const BACKGROUND: &str = "while :; do printf '%1400s\\n' '' | tr ' ' x; sleep 0.033; done";
 
 #[cfg(windows)]
 const BACKSPACE: &[u8] = b"\x08";

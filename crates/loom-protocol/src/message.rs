@@ -543,6 +543,114 @@ pub enum ClientMessage {
         below: bool,
         request_id: u64,
     },
+    /// End-to-end flow control: cumulative bytes of server frames (after
+    /// the ServerHello) the client has received on this connection. Sent
+    /// by the client IO thread every 16 KiB or 50 ms after unacknowledged
+    /// data. A server limits the data it has in flight to a client only
+    /// once that client has sent its first `FlowAck`, so clients that
+    /// never send it (older builds, the web client) are unaffected.
+    FlowAck {
+        received: u64,
+    },
+    /// Peer mailbox: queue a message for mailbox `to` on this server, or
+    /// hand it straight to that mailbox's waiting `PeerRecv`. Answered
+    /// with [`ServerMessage::PeerSendResult`] or `Error`.
+    ///
+    /// `to` is a bare mailbox name on the receiving server; `from` is the
+    /// sender's address, `"name"` or `"host:name"`. `reply_to` names the
+    /// message id being answered; its thread part becomes the new
+    /// message's thread. `None` starts a new thread.
+    PeerSend {
+        to: String,
+        from: String,
+        subject: String,
+        body: String,
+        reply_to: Option<String>,
+    },
+    /// Peer mailbox: take queued messages for mailbox `name`. With `wait`,
+    /// an empty mailbox parks the request until a message arrives, the
+    /// server-side `timeout_ms` expires, or a newer waiter for the same
+    /// name preempts it. Answered with [`ServerMessage::PeerMessages`].
+    PeerRecv {
+        name: String,
+        wait: bool,
+        timeout_ms: Option<u64>,
+    },
+    /// Peer mailbox: list the mailboxes on this server. Answered with
+    /// [`ServerMessage::PeerListReply`].
+    PeerList,
+    /// Peer mailbox: message history of mailbox `name` (`None` = every
+    /// mailbox on this server, merged), newest `limit` entries. Answered
+    /// with [`ServerMessage::PeerLogReply`].
+    PeerLog {
+        name: Option<String>,
+        limit: u32,
+    },
+    /// `loomtty run`: start `spec` in a pane of this server.
+    ///
+    /// Answered with [`ServerMessage::RunStarted`] once the run is
+    /// registered. With `wait`, [`ServerMessage::RunFinished`] follows on
+    /// the same connection when the run ends (a deferred reply). A request
+    /// rejected before a run is registered gets `RunFinished` with
+    /// [`RunEnd::StartFailed`] directly, without `RunStarted`, whatever
+    /// `wait` says. Needs a server of at least `MIN_RUN_VERSION`.
+    RunStart {
+        spec: RunSpec,
+        wait: bool,
+    },
+    /// `loomtty runs ls`: `Some(id)` asks for that run (an empty list when
+    /// it is unknown); `None` asks for the most recent `limit` runs.
+    /// Answered with [`ServerMessage::RunList`].
+    RunQuery {
+        id: Option<String>,
+        limit: u32,
+    },
+    /// Read part of a run's output log. Answered with
+    /// [`ServerMessage::RunLogChunk`].
+    RunLogRead {
+        id: String,
+        range: RunLogRange,
+    },
+    /// End a run (its whole process tree). Answered with
+    /// [`ServerMessage::RunStopReply`].
+    RunStop {
+        id: String,
+    },
+    /// `loomtty runs wait`: answered with [`ServerMessage::RunFinished`]
+    /// when the run ends, or at once if it has ended already; an unknown
+    /// run gets [`ServerMessage::Error`]. Needs a server of at least
+    /// `VERSION_0_5_0`.
+    RunWait {
+        id: String,
+    },
+    /// Borrow a connection to the loomtty-server at `host` (an ssh
+    /// destination; its `[remote] port` is `port`) from the local server's
+    /// connection pool. Answered with [`ServerMessage::RelayReady`], after
+    /// which every frame on this connection is passed through unchanged in
+    /// both directions until [`ClientMessage::RelayClose`]; or with
+    /// [`ServerMessage::Error`]. Only the local socket / pipe accepts it.
+    /// Needs a server of at least `VERSION_0_5_0`.
+    RelayOpen {
+        host: String,
+        port: u16,
+        ssh_port: u16,
+    },
+    /// End a relay and give its connection back to the pool. Sent only
+    /// when no request is waiting for a reply; a client that disconnects
+    /// without it gets its connection closed instead.
+    RelayClose,
+    /// Read up to `max_bytes` of one output stream of a `--pipe` run,
+    /// starting at byte `offset`. Answered with
+    /// [`ServerMessage::RunPipeChunk`]; a run that did not run with
+    /// `--pipe` gets [`ServerMessage::Error`]. The server clamps
+    /// `max_bytes` to `RUN_LOG_CHUNK_MAX`. Needs a server of at least
+    /// `VERSION_0_5_0`.
+    RunPipeRead {
+        id: String,
+        stream: RunStream,
+        offset: u64,
+        max_bytes: u32,
+    },
 }
 
 /// Control messages from server to client (msgpack encoded, tags 0x10-0x1F).
@@ -677,6 +785,357 @@ pub enum ServerMessage {
         pane_id: Option<u64>,
         error: Option<String>,
     },
+    /// Reply to [`ClientMessage::PeerSend`]: the id and thread the server
+    /// gave the message, and whether a waiting receiver got it.
+    PeerSendResult {
+        id: String,
+        thread: String,
+        status: PeerDelivery,
+    },
+    /// Reply to [`ClientMessage::PeerRecv`]. `messages` are in arrival
+    /// order and already moved to the mailbox's `seen/` directory;
+    /// `remaining` counts the messages still queued after this batch.
+    /// `reason` tells the receiver why the call returned.
+    PeerMessages {
+        messages: Vec<PeerMessage>,
+        remaining: u32,
+        reason: PeerRecvReason,
+    },
+    /// Reply to [`ClientMessage::PeerList`]. `host` is the server's
+    /// `[peer] host` (empty when unset).
+    PeerListReply { host: String, peers: Vec<PeerInfo> },
+    /// Reply to [`ClientMessage::PeerLog`], oldest first.
+    PeerLogReply { entries: Vec<PeerLogEntry> },
+    /// Reply to [`ClientMessage::RunStart`]: the run is registered under
+    /// `id`.
+    RunStarted { id: String },
+    /// A run ended: the deferred reply to a waiting
+    /// [`ClientMessage::RunStart`], or its immediate reply when the request
+    /// failed validation (then `info.id` may be empty and `info.message`
+    /// says why). `changed_files` lists the `git status` entries a `--tree`
+    /// run added or changed in its build directory (at most
+    /// `RUN_CHANGED_FILES_MAX` entries and `RUN_CHANGED_FILES_MAX_BYTES`).
+    RunFinished {
+        info: RunInfo,
+        changed_files: Vec<String>,
+    },
+    /// Reply to [`ClientMessage::RunQuery`], newest first, trimmed to the
+    /// frame budget.
+    RunList { runs: Vec<RunInfo> },
+    /// Reply to [`ClientMessage::RunLogRead`]. `data` is UTF-8 text cut on
+    /// character boundaries and starts at byte `offset` of the log;
+    /// `next_offset` is where a following `Bytes` read continues. `eof`:
+    /// `data` reaches the current end of the log. `running`: the run has
+    /// not finished, so the log may still grow.
+    RunLogChunk {
+        id: String,
+        offset: u64,
+        next_offset: u64,
+        data: String,
+        eof: bool,
+        running: bool,
+    },
+    /// Reply to [`ClientMessage::RunStop`]. `stopped` is `false` when the
+    /// run had already ended (or its end reason was already decided).
+    RunStopReply { id: String, stopped: bool },
+    /// Reply to [`ClientMessage::RelayOpen`]: the relay is up. `version` is
+    /// the remote server's packed package version from its hello; the
+    /// remote's own hello is not repeated.
+    RelayReady { version: u32 },
+    /// Reply to [`ClientMessage::RunPipeRead`]: the bytes of `stream`
+    /// from `offset` on, exactly as the program wrote them. `eof`: `data`
+    /// reaches the current end of the stream.
+    RunPipeChunk {
+        id: String,
+        stream: RunStream,
+        offset: u64,
+        #[serde(with = "bin")]
+        data: Vec<u8>,
+        eof: bool,
+    },
+}
+
+/// `Vec<u8>` as a msgpack `bin` (one byte per byte) instead of an array of
+/// integers (up to two bytes per byte).
+mod bin {
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub(super) fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(data)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+        impl<'de> de::Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_byte_buf(Bytes)
+    }
+}
+
+/// Outcome of a [`ClientMessage::PeerSend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerDelivery {
+    /// A `PeerRecv` was waiting on the mailbox and the message went to it.
+    Delivered,
+    /// Nobody was waiting; the message is stored for the next `PeerRecv`.
+    /// `unread` counts the queued messages including this one.
+    /// `last_seen_ms` is when the mailbox owner was last active (Unix
+    /// milliseconds); `None` if the mailbox has never been used.
+    Queued {
+        unread: u32,
+        last_seen_ms: Option<u64>,
+    },
+}
+
+/// Why a [`ServerMessage::PeerMessages`] reply was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerRecvReason {
+    /// `messages` holds at least one message.
+    Messages,
+    /// The mailbox was empty and the request did not wait.
+    Empty,
+    /// The request waited for its `timeout_ms` without a message.
+    Timeout,
+    /// A newer waiting `PeerRecv` for the same mailbox took over.
+    Preempted,
+}
+
+/// Lifecycle state of a mailbox message, as shown by `PeerLog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerMsgState {
+    /// Waiting in the mailbox's `new/` directory.
+    Queued,
+    /// Handed to a `PeerRecv`; the owner has not been active since.
+    Delivered,
+    /// Delivered, and the owner has been active since.
+    Read,
+}
+
+/// One message handed out by [`ServerMessage::PeerMessages`].
+///
+/// **Wire-format invariant.** Positional msgpack array: only ever append
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMessage {
+    /// `<thread>-<random>`, see `loom_session::peer`.
+    pub id: String,
+    pub thread: String,
+    /// Sender address, `"name"` or `"host:name"`.
+    pub from: String,
+    /// Receiving mailbox name.
+    pub to: String,
+    pub subject: String,
+    /// Id of the message this one answers.
+    pub reply_to: Option<String>,
+    /// Unix milliseconds when the server accepted the message.
+    pub sent_ms: u64,
+    /// Unix milliseconds when the server handed it out.
+    pub delivered_ms: u64,
+    /// Absolute path of the stored message file (in `seen/`) on the
+    /// server's machine.
+    pub path: String,
+    /// UTF-8 message body.
+    pub body: String,
+}
+
+/// One mailbox in [`ServerMessage::PeerListReply`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub name: String,
+    /// A `PeerRecv` with `wait` is parked on this mailbox.
+    pub waiting: bool,
+    /// Messages queued in `new/`.
+    pub unread: u32,
+    /// Unix milliseconds of the owner's last activity; `None` if never.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// One message in [`ServerMessage::PeerLogReply`] (no body).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerLogEntry {
+    pub id: String,
+    pub thread: String,
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub sent_ms: u64,
+    /// `None` while the message is still queued.
+    pub delivered_ms: Option<u64>,
+    pub state: PeerMsgState,
+    /// Absolute path of the message file on the server's machine.
+    pub path: String,
+}
+
+/// What [`ClientMessage::RunStart`] runs.
+///
+/// **Wire-format invariant.** Positional msgpack array: only ever append
+/// fields (with `#[serde(default)]`). That lets a newer reader decode an
+/// older, shorter array; an older reader rejects a longer one
+/// (`LengthMismatch`), so a client may send an appended field only to a
+/// server whose version knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSpec {
+    /// Program and arguments, passed as they are (no shell).
+    pub argv: Vec<String>,
+    /// Working directory. Without `tree`: an existing directory on the
+    /// server's machine (`None` = the server's default). With `tree`: a
+    /// relative path inside the build directory (`None` = its root).
+    pub cwd: Option<String>,
+    /// Extra environment, applied last, in order.
+    pub env: Vec<(String, String)>,
+    /// Session to open the pane in; `""` = the server's `[run] session`.
+    pub session: String,
+    /// Kill the process tree after this long, counted from registration.
+    /// `None` = no limit.
+    pub timeout_ms: Option<u64>,
+    /// Check out a pushed commit into a build directory first.
+    pub tree: Option<RunTree>,
+    /// `Some(true)`: run without a terminal, stdout and stderr each kept
+    /// byte for byte (`loomtty run --pipe`). Left `None` (not encoded)
+    /// otherwise, so the spec still decodes on a 0.4 server; sent only to
+    /// servers of `VERSION_0_5_0` or newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipe: Option<bool>,
+}
+
+impl RunSpec {
+    /// Whether the run is a `--pipe` run.
+    pub fn is_pipe(&self) -> bool {
+        self.pipe == Some(true)
+    }
+}
+
+/// The `--tree` part of a [`RunSpec`]: the server checks out `commit` from
+/// the repository `repo` into the worktree `dir` before running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTree {
+    /// Path of any clone of the project on the server's machine.
+    pub repo: String,
+    /// Build directory (a linked worktree of `repo`) on the server's
+    /// machine.
+    pub dir: String,
+    /// Full commit id, 40 or 64 lowercase hex digits.
+    pub commit: String,
+}
+
+/// One run, as reported by [`ServerMessage::RunFinished`] and
+/// [`ServerMessage::RunList`].
+///
+/// **Wire-format invariant.** Positional msgpack array: only ever append
+/// fields (with `#[serde(default)]`). That lets a newer reader decode an
+/// older, shorter array; an older reader rejects a longer one
+/// (`LengthMismatch`), so the server may send an appended field only to
+/// clients whose version knows it (as [`SessionInfo::ephemeral`] does).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    /// 12 characters `[0-9a-z]`; empty for a request rejected before it
+    /// was registered.
+    pub id: String,
+    pub state: RunState,
+    /// Why the run ended; `None` until it has.
+    pub reason: Option<RunEnd>,
+    /// The program's own exit status, when it ran and was reaped.
+    pub exit_code: Option<i32>,
+    /// `argv` joined for display, cut to `RUN_COMMAND_PREVIEW_MAX` bytes.
+    pub command: String,
+    /// Working directory the program was started in (or asked for).
+    pub cwd: String,
+    /// Session the pane was opened in.
+    pub session: String,
+    /// Unix milliseconds when the run was registered.
+    pub started_ms: u64,
+    /// Wall time from registration to the end; `None` while running.
+    pub duration_ms: Option<u64>,
+    /// Size of the output log in bytes.
+    pub output_bytes: u64,
+    /// Lines in the output log.
+    pub output_lines: u64,
+    /// The log is incomplete: lines were lost or the size cap was hit.
+    pub truncated: bool,
+    /// Human-readable detail, e.g. why the run failed to start.
+    pub message: String,
+    /// Set for a `--pipe` run (and only for one): the sizes of its stdout
+    /// and stderr. Sent only to clients of `VERSION_0_5_0` or newer; for
+    /// older ones the server leaves it `None` (not encoded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<RunStreams>,
+}
+
+/// Output sizes of a `--pipe` run, see [`RunInfo::streams`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStreams {
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+}
+
+/// One output stream of a `--pipe` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunStream {
+    Stdout,
+    Stderr,
+}
+
+/// Lifecycle of a run. `Preparing` and `Finishing` happen only for runs
+/// with a [`RunTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunState {
+    /// Locking and checking out the build directory.
+    Preparing,
+    /// The program is running in its pane.
+    Running,
+    /// The program has exited; the remaining output is being collected.
+    Draining,
+    /// Comparing the build directory with its state before the run.
+    Finishing,
+    /// Ended; [`RunInfo::reason`] says why.
+    Finished,
+}
+
+/// Why a run ended. The exit status lives only in [`RunInfo::exit_code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunEnd {
+    /// The program exited on its own.
+    Exited,
+    /// `timeout_ms` passed; the process tree was killed.
+    TimedOut,
+    /// Ended by [`ClientMessage::RunStop`].
+    Stopped,
+    /// Its pane (or the pane's column or session) was closed.
+    PaneClosed,
+    /// The request was rejected or the program could not be started.
+    StartFailed,
+    /// Locking or checking out the build directory failed.
+    TreeFailed,
+    /// The server stopped while the run was in progress.
+    ServerRestarted,
+}
+
+/// Which part of a run's log [`ClientMessage::RunLogRead`] asks for. The
+/// server clamps `max_bytes` to `RUN_LOG_CHUNK_MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunLogRange {
+    /// Up to `max_bytes` starting at byte `offset`.
+    Bytes { offset: u64, max_bytes: u32 },
+    /// The last `lines` lines, at most `max_bytes` of them.
+    Tail { lines: u32, max_bytes: u32 },
 }
 
 /// Direction of the edge bounce.
@@ -698,6 +1157,25 @@ pub struct SessionInfo {
     pub pane_count: usize,
     /// Number of attached clients.
     pub client_count: usize,
+    /// A temporary session (such as the one `loomtty run` uses): never
+    /// saved or restored, and skipped when a client picks a session to
+    /// attach to automatically. See [`SessionInfo::is_ephemeral`].
+    ///
+    /// Sent only to clients of [`MIN_RUN_VERSION`] or newer: a 0.3 client
+    /// decodes a four-element array and rejects a longer one, so for it
+    /// the server leaves this `None` (not encoded) and drops ephemeral
+    /// sessions from the list.
+    ///
+    /// [`MIN_RUN_VERSION`]: crate::codec::MIN_RUN_VERSION
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+}
+
+impl SessionInfo {
+    /// Whether the server marked this session as ephemeral.
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral == Some(true)
+    }
 }
 
 /// Detailed session info returned by GetSessionInfo IPC command.

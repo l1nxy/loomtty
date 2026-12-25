@@ -242,6 +242,15 @@ impl AppModel {
             ));
         }
 
+        // A restored or directly opened remote has no live local slot to list.
+        if self.remote_config.is_some() && !self.background_slots.contains_key("local") {
+            let label = match &self.local_session_hint {
+                Some(name) => format!("  {name}  [local]"),
+                None => "Connect: Local".to_string(),
+            };
+            entries.push(PaletteEntry::new(label, PaletteEntryKind::ConnectLocal));
+        }
+
         // Background slot sessions (sorted by slot id for stable order)
         let mut slot_ids: Vec<&String> = self.background_slots.keys().collect();
         slot_ids.sort();
@@ -697,6 +706,7 @@ mod tests {
             running: true,
             pane_count: 1,
             client_count: 1,
+            ephemeral: None,
         }
     }
 
@@ -805,6 +815,54 @@ mod tests {
     }
 
     #[test]
+    fn remote_only_window_offers_local_attach_until_a_real_local_slot_exists() {
+        let (mut model, _rx) = make_model_with_tx();
+        model.open_session_palette();
+        assert_eq!(
+            count_entries(&model, |k| matches!(k, PaletteEntryKind::ConnectLocal)),
+            0
+        );
+        model.set_connection_target(Some(RemoteConnectionConfig {
+            host: "dev".into(),
+            port: 7890,
+            ssh_port: 22,
+        }));
+        assert_eq!(model.active_slot_id, "remote:dev:7890");
+        model.open_session_palette();
+        assert_eq!(
+            count_entries(&model, |k| matches!(k, PaletteEntryKind::ConnectLocal)),
+            1
+        );
+        model.local_session_hint = Some("work".into());
+        model.open_command_palette();
+        assert!(
+            model
+                .command_palette
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| matches!(e.kind, PaletteEntryKind::ConnectLocal)
+                    && e.label.contains("work"))
+        );
+
+        let (local, _events, _commands) = make_slot("local", ConnectionKind::Local, "work", true);
+        model.background_slots.insert("local".into(), local);
+        model.open_session_palette();
+        assert_eq!(
+            count_entries(&model, |k| matches!(k, PaletteEntryKind::ConnectLocal)),
+            0
+        );
+        assert_eq!(
+            count_entries(
+                &model,
+                |k| matches!(k, PaletteEntryKind::GoToSession { slot_id, .. } if slot_id == "local")
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn build_entries_deterministic_slot_order() {
         let (mut model, _rx) = make_model_with_tx();
 
@@ -852,12 +910,12 @@ mod tests {
             port: 7890,
             ssh_port: 22,
         });
-        model.config.remote.hosts.push(RemoteHostConfig {
-            name: "active".into(),
-            host: "active.example.com".into(),
-            port: 7890,
-            ssh_port: 22,
-        });
+        model.config.remote.hosts.push(RemoteHostConfig::new(
+            "active",
+            "active.example.com",
+            7890,
+            22,
+        ));
 
         model.open_session_palette();
 
@@ -884,12 +942,11 @@ mod tests {
         model
             .background_slots
             .insert("remote:bg.example.com:7890".into(), slot);
-        model.config.remote.hosts.push(RemoteHostConfig {
-            name: "bg".into(),
-            host: "bg.example.com".into(),
-            port: 7890,
-            ssh_port: 22,
-        });
+        model
+            .config
+            .remote
+            .hosts
+            .push(RemoteHostConfig::new("bg", "bg.example.com", 7890, 22));
 
         model.open_session_palette();
 
@@ -906,12 +963,11 @@ mod tests {
     fn build_entries_sessions_only_uses_direct_connect() {
         let (mut model, _rx) = make_model_with_tx();
 
-        model.config.remote.hosts.push(RemoteHostConfig {
-            name: "dev".into(),
-            host: "dev.example.com".into(),
-            port: 7890,
-            ssh_port: 22,
-        });
+        model
+            .config
+            .remote
+            .hosts
+            .push(RemoteHostConfig::new("dev", "dev.example.com", 7890, 22));
 
         model.open_session_palette();
 
@@ -927,12 +983,11 @@ mod tests {
     fn build_entries_command_palette_uses_remote_host() {
         let (mut model, _rx) = make_model_with_tx();
 
-        model.config.remote.hosts.push(RemoteHostConfig {
-            name: "dev".into(),
-            host: "dev.example.com".into(),
-            port: 7890,
-            ssh_port: 22,
-        });
+        model
+            .config
+            .remote
+            .hosts
+            .push(RemoteHostConfig::new("dev", "dev.example.com", 7890, 22));
 
         model.open_command_palette();
 
@@ -1184,12 +1239,12 @@ mod tests {
     fn filter_palette_matches_direct_connect_entries() {
         let (mut model, _rx) = make_model_with_tx();
 
-        model.config.remote.hosts.push(RemoteHostConfig {
-            name: "production".into(),
-            host: "prod.example.com".into(),
-            port: 7890,
-            ssh_port: 22,
-        });
+        model.config.remote.hosts.push(RemoteHostConfig::new(
+            "production",
+            "prod.example.com",
+            7890,
+            22,
+        ));
 
         model.open_session_palette();
 

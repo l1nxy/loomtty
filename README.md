@@ -116,11 +116,14 @@ a native Settings window with searchable categories and standard macOS controls.
 Changes save automatically; invalid values show an error without changing the
 configuration. **⌘W** closes Settings and returns to the terminal.
 
-For isolated runs, `LOOM_CONFIG_FILE` overrides the config file and
-`LOOM_STATE_DIR` overrides the session-state directory (use absolute paths).
-Both the client and server must receive the same overrides. On macOS, a private
-`TMPDIR` also isolates the server socket. See [bench/README.md](bench/README.md)
-for the macOS terminal comparison suite.
+For isolated runs, `LOOM_CONFIG_FILE` overrides the config file,
+`LOOM_STATE_DIR` the session-state directory, `LOOM_RUNTIME_DIR` the runtime
+directory (server log, shell-integration scripts, Unix socket) and, on Windows,
+`LOOM_PIPE_NAME` the server's named pipe (a bare name is placed under
+`\\.\pipe\`). Use absolute paths. Both the client and server must receive
+the same overrides; together they let a second server run beside your normal
+one. On macOS, a private `TMPDIR` also isolates the server socket. See
+[bench/README.md](bench/README.md) for the macOS terminal comparison suite.
 
 ## Shell Integration
 

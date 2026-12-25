@@ -1,6 +1,9 @@
 pub(crate) mod client;
 mod connection;
 mod damage;
+#[cfg(test)]
+mod kcp_tests;
+mod relay;
 pub(crate) mod server;
 pub(crate) mod session;
 mod tick;
@@ -170,6 +173,13 @@ pub async fn prepare_daemon_with(
     server.pane_inset = (config.appearance.padding + config.appearance.border_width) * 2.0;
     server.idle_timeout = std::time::Duration::from_secs(config.server.idle_timeout_secs);
     server.session_config = config.session.clone();
+    server.peer.host = config.peer.host.clone();
+    server
+        .runs
+        .configure(&config.run.session, config.run.keep_days);
+    // Runs a previous server left unfinished are marked ServerRestarted;
+    // expired logs and records go.
+    server.runs.startup_scan();
     let shutdown = Arc::new(Notify::new());
     let input_notify = Arc::new(Notify::new());
 
@@ -178,6 +188,8 @@ pub async fn prepare_daemon_with(
     server.pty_notify = Some(Arc::new(move || pty_wake.notify_one()));
 
     let state = Arc::new(Mutex::new(server));
+    // Run preparation and finishing threads report back through this.
+    state.lock().await.runs.handle = Arc::downgrade(&state);
 
     // Spawn tick loop
     let tick_state = state.clone();
@@ -256,6 +268,8 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
     // respawn over.
     let _exited_guard = SetOnDrop(ds.server_exited);
     let input_notify = ds.input_notify;
+    // Connections lent to `loomtty run` / `runs` / `peer` (`RelayOpen`).
+    let pool = relay::Pool::new(relay::ssh_opener());
     #[cfg(unix)]
     let listener = ds.listener;
     #[cfg(windows)]
@@ -274,6 +288,24 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
             Ok(tcp) => Some(tcp),
             Err(e) => {
                 log::error!("remote listener disabled: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Optional UDP (KCP) data path for remote clients. Like the listeners
+    // above it is an add-on: a bind failure disables only KCP (clients in
+    // `auto` mode then stay on the SSH stream).
+    let kcp_hub = if tcp_listener.is_some() && ds.config.remote.kcp.enabled {
+        match start_kcp_hub(&ds.config.remote.kcp) {
+            Ok(hub) => {
+                state.lock().await.kcp_hub = Some(hub.clone());
+                Some(hub)
+            }
+            Err(e) => {
+                log::error!("kcp transport disabled: {e:#}");
                 None
             }
         }
@@ -354,7 +386,7 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
                     let client_shutdown = shutdown.clone();
                     let client_input_notify = input_notify.clone();
                     let (reader, writer) = stream.into_split();
-                    tokio::spawn(connection::handle_client(reader, writer, state, client_shutdown, client_input_notify));
+                    tokio::spawn(connection::handle_local_client(reader, writer, state, client_shutdown, client_input_notify, pool.clone()));
                 }
                 result = tcp_accept(&tcp_listener) => {
                     let (stream, addr) = match result {
@@ -372,7 +404,7 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
                     let client_shutdown = shutdown.clone();
                     let client_input_notify = input_notify.clone();
                     let (reader, writer) = stream.into_split();
-                    tokio::spawn(connection::handle_client(reader, writer, state, client_shutdown, client_input_notify));
+                    tokio::spawn(connection::handle_remote_stream(reader, writer, kcp_hub.clone(), state, client_shutdown, client_input_notify));
                 }
                 _ = shutdown.notified() => {
                     log::info!("accept loop shutting down");
@@ -415,7 +447,7 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
                     let client_shutdown = shutdown.clone();
                     let client_input_notify = input_notify.clone();
                     let (reader, writer) = stream.into_split();
-                    tokio::spawn(connection::handle_client(reader, writer, state, client_shutdown, client_input_notify));
+                    tokio::spawn(connection::handle_remote_stream(reader, writer, kcp_hub.clone(), state, client_shutdown, client_input_notify));
                     continue;
                 }
                 _ = shutdown.notified() => {
@@ -432,12 +464,13 @@ pub async fn run_daemon_loop(mut ds: DaemonState) -> Result<()> {
             let client_shutdown = shutdown.clone();
             let client_input_notify = input_notify.clone();
             let (reader, writer) = tokio::io::split(connected);
-            tokio::spawn(connection::handle_client(
+            tokio::spawn(connection::handle_local_client(
                 reader,
                 writer,
                 state,
                 client_shutdown,
                 client_input_notify,
+                pool.clone(),
             ));
         }
     }
@@ -458,6 +491,35 @@ async fn bind_remote_listener(port: u16) -> Result<tokio::net::TcpListener> {
          WARNING: no authentication, intended for SSH tunnel use only"
     );
     Ok(tcp)
+}
+
+/// Bind the `[remote.kcp]` UDP hub.
+fn start_kcp_hub(cfg: &loom_config::schema::KcpServerConfig) -> Result<Arc<loom_kcp::UdpHub>> {
+    let bind: std::net::Ipv4Addr = if cfg.bind.is_empty() {
+        std::net::Ipv4Addr::UNSPECIFIED
+    } else {
+        cfg.bind
+            .parse()
+            .with_context(|| format!("[remote.kcp] bind {:?} is not an IPv4 address", cfg.bind))?
+    };
+    let hub = loom_kcp::UdpHub::bind(loom_kcp::HubConfig {
+        bind,
+        udp_port: cfg.udp_port,
+        dup_delay_ms: cfg.dup_delay_ms,
+        dup_max_bytes: cfg.dup_max_bytes,
+    })
+    .map_err(|e| {
+        bind_error(
+            "remote.kcp.udp_port",
+            std::net::SocketAddr::from((bind, cfg.udp_port)),
+            e,
+        )
+    })?;
+    log::info!(
+        "loomtty-server KCP/UDP data path on {} (sessions are keyed via the SSH tunnel)",
+        hub.local_addr()
+    );
+    Ok(hub)
 }
 
 /// Explain a listener bind failure in terms of the config key to change.

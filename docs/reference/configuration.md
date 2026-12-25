@@ -30,6 +30,8 @@ friendly introduction see [Configuration](/guide/configuration).
 | [`[server]`](#server) | Daemon idle timeout |
 | [`[prediction]`](#prediction) | Mosh-style predictive echo |
 | [`[web]`](#web) | Browser gateway |
+| [`[peer]`](#peer) | Name of this machine for `loomtty peer` |
+| [`[run]`](#run) | Session and log retention for `loomtty run` |
 | [`[keys]`](#keys) | Leader and keybindings |
 | [`[theme]`](#theme) | Colors and presets |
 
@@ -217,14 +219,16 @@ preset_widths = [
 | `vertical_swipe_threshold` | float | `50.0` | Vertical swipe activation distance. |
 | `horizontal_swipe_threshold` | float | `50.0` | Horizontal swipe activation distance. |
 | `smooth_scroll` | bool | `true` | Smooth (pixel) scrolling. |
-| `scroll_pixels_per_line` | float | `20.0` | Pixels per line for discrete scroll. |
+| `scroll_pixels_per_line` | float | `20.0` | Touchpad travel per scrolled line when `smooth_scroll` is on, in logical pixels (scaled by the display's scale factor). |
 
 ## `[remote]`
 
 | Key | Type | Default | Description |
 | --- | ---- | ------- | ----------- |
-| `enabled` | bool | `false` | Listen for remote attach connections. |
-| `port` | int | `7890` | Listener port. |
+| `enabled` | bool | `false` | Server: listen for remote attach connections (on `127.0.0.1`, for SSH tunnels). |
+| `port` | int | `7890` | Server: listener port. |
+| `transport` | string | `"auto"` | Client: data path for remote hosts — `"auto"` (try UDP, fall back to SSH), `"kcp"` (UDP only), `"ssh"` (never UDP). |
+| `kcp_punch_timeout_ms` | int | `3000` | Client: how long to try to establish the UDP path (500–30000). |
 | `hosts` | table[] | `[]` | Saved hosts shown in the session palette. |
 
 Each entry in `hosts` is:
@@ -235,16 +239,65 @@ Each entry in `hosts` is:
 | `host` | string | — | Hostname or IP. |
 | `port` | int | `7890` | Remote loomtty port. |
 | `ssh_port` | int | `22` | SSH port for the tunnel. |
+| `transport` | string | — | Optional per-host override of `[remote] transport`. |
+| `udp_host` | string | `""` | Optional address to send UDP to when the SSH host name is not reachable over UDP (jump hosts, `ProxyCommand`). Empty = the host `ssh` connects to. |
+| `repos` | table | `{}` | `loomtty run --tree` targets on this host, one `[remote.hosts.repos.<name>]` table per repository (see below). |
+
+Each `[remote.hosts.repos.<name>]` table describes where `loomtty run --tree`
+delivers the repository `<name>` (by default the directory name of the local
+repository root) on that host. Paths are on the remote host.
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `repo` | string | — | Absolute path of any clone of the project on the host. The working tree is pushed into it; build directories are its linked worktrees. |
+| `builds` | string | — | Absolute path of the parent directory of the build directories, one per tree name. |
+| `env` | table | `{}` | Extra environment variables for runs in this repository, applied before `--env` from the command line. |
+
+`repo` and `builds` must be absolute paths on the host (`/...`, `X:/...`,
+`X:\...` or `\\server\share\...`; not `~` or relative), and must not contain
+a newline, NUL or single quote.
+
+```toml
+[[remote.hosts]]
+name = "build"
+host = "build.example.com"
+
+[remote.hosts.repos.myproject]
+repo = "C:/src/myproject"
+builds = "D:/builds/myproject"
+env = { CARGO_TARGET_DIR = "D:/builds/myproject/target" }
+```
+
+A shared `CARGO_TARGET_DIR` like the one above is only safe for build tools
+that lock their cache themselves (Cargo does): runs with different tree names
+enter it at the same time.
+
+### `[remote.kcp]`
+
+Server-side settings for the encrypted UDP (KCP) data path. Nothing listens on
+UDP unless `enabled = true` (and `[remote] enabled = true`).
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `enabled` | bool | `false` | Offer the UDP transport to remote clients. |
+| `bind` | string | `""` | IPv4 address to bind; empty = all IPv4 interfaces. Set it to one interface (e.g. a VPN address) to limit exposure. |
+| `udp_port` | int | `0` | UDP port; `0` = OS-assigned at server start. Fix it only if you want an explicit firewall rule. |
+| `dup_delay_ms` | int | `15` | Small datagrams are sent a second time after this delay (0–200; `0` disables duplication). |
+| `dup_max_bytes` | int | `300` | Only datagrams with at most this much payload are duplicated (0–1166). |
 
 ```toml
 [remote]
 enabled = true
 port = 7890
 
+[remote.kcp]
+enabled = true
+
 [[remote.hosts]]
 name = "devbox"
 host = "dev.example.com"
 ssh_port = 22
+transport = "auto"
 ```
 
 See [Remote & Predictive Echo](/guide/remote-attach).
@@ -299,6 +352,42 @@ Browser gateway — disabled by default. The easiest way to enable it is the
 - `static_dir` is served **without** the token, so put only the public web
   bundle there — never secrets.
 :::
+
+## `[peer]`
+
+Agent mailboxes (`loomtty peer`). A mailbox on this machine is addressed by its
+bare name; a mailbox on another machine by `host:name`.
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `host` | string | `""` | This machine's name in peer addresses. Use the name the other machines give it in their `[[remote.hosts]]`. Same rule as session names (lowercase letters, digits, `-`; max 64), and not a Windows device name (`con`, `nul`, `com1`, …). Empty = local mailboxes only: messages to another machine are refused, because the recipient could not reply. |
+
+```toml
+[peer]
+host = "laptop"
+```
+
+`loomtty-server` reads `host` when it starts: restart it after changing the
+value. (The `loomtty peer` command reads it on every call, so until the
+restart the two disagree about which senders are local.)
+
+## `[run]`
+
+Settings for commands started with `loomtty run`. `session` and `keep_days`
+are read by the server; `pool` by the command line on every call.
+
+| Key | Type | Default | Description |
+| --- | ---- | ------- | ----------- |
+| `session` | string | `"jobs"` | Session the run panes open in when the caller names none. Same rule as session names. It is a temporary session: never saved or restored, and skipped when a client picks a session to attach to automatically (`loomtty attach jobs` opens it). |
+| `keep_days` | int | `7` | Days to keep the logs and records of finished runs. Min `1`. |
+| `pool` | bool | `true` | `loomtty run`, `runs` and `peer` reach remote hosts through the local server's connection pool, which keeps ssh connections open between commands (see [Running commands](/guide/run#connection-pool)). `false`: each command opens its own ssh connection. |
+
+```toml
+[run]
+session = "jobs"
+keep_days = 7
+pool = true
+```
 
 ## `[keys]`
 

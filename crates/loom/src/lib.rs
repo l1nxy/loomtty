@@ -19,8 +19,21 @@ mod grid;
 mod init;
 #[cfg(target_os = "macos")]
 mod macos;
+mod peer;
 mod recent_hosts;
-mod remote_validate;
+mod remote_kcp;
+mod rpc;
+mod run;
+
+/// Headless entry points for tools and benchmarks that drive a remote
+/// connection with the real client code (e.g. `examples/remote_echo.rs`).
+pub mod remote_tools {
+    pub use crate::connection::connect_remote;
+    pub use crate::remote_kcp::RemoteTransportOptions;
+    pub use loom_app::app::{DisconnectReason, ServerEvent};
+    pub use loom_config::schema::RemoteTransport;
+}
+use loom_ssh::validate as remote_validate;
 mod web;
 
 use anyhow::Result;
@@ -154,6 +167,26 @@ pub fn run(cli: CliCommand) -> Result<()> {
             }
             return control::run_control_command(msg, json);
         }
+        CliCommand::Peer { subcommand, json } => {
+            let mut config = LoomConfig::load()?;
+            sanitize_remote_hosts(&mut config);
+            // `peer` owns its exit status (3 = empty / timeout, 4 =
+            // preempted), so it reports its own errors and exits here.
+            std::process::exit(peer::run(subcommand, json, &config));
+        }
+        CliCommand::Run(args) => {
+            // `run` exits with the command's own status (or 124-126), so a
+            // configuration error is a loomtty-side failure (125), never
+            // an exit status the command could have returned.
+            let mut config = run::load_config_or_exit(run::EXIT_LOOMTTY);
+            sanitize_remote_hosts(&mut config);
+            std::process::exit(run::run(args, &config));
+        }
+        CliCommand::Runs { subcommand } => {
+            let mut config = run::load_config_or_exit(1);
+            sanitize_remote_hosts(&mut config);
+            std::process::exit(run::runs(subcommand, &config));
+        }
         CliCommand::Delete { session_name } => {
             let dir = loom_protocol::transport::state_dir();
             match loom_session::restore::delete_session(&session_name, &dir) {
@@ -219,8 +252,17 @@ pub fn run(cli: CliCommand) -> Result<()> {
         session_name,
         port,
         ssh_port,
+        transport,
     } = cli
     {
+        let mut config = LoomConfig::load()?;
+        sanitize_remote_hosts(&mut config);
+        // Unspecified --port / --ssh-port come from the matching saved host,
+        // so `loomtty remote <name>` or `loomtty remote user@host` honours
+        // `[[remote.hosts]]` instead of silently dialing the default port.
+        let (host, port, ssh_port) =
+            resolve_remote_target(&config.remote.hosts, host, port, ssh_port);
+
         if let Err(e) = remote_validate::validate_fields(&host, port, ssh_port) {
             eprintln!("error: invalid remote target: {e}");
             std::process::exit(2);
@@ -241,8 +283,6 @@ pub fn run(cli: CliCommand) -> Result<()> {
             }
         });
 
-        let mut config = LoomConfig::load()?;
-        sanitize_remote_hosts(&mut config);
         log::info!(
             "config: font={} size={}, remote={}:{}, session={}",
             config.font.family,
@@ -257,11 +297,14 @@ pub fn run(cli: CliCommand) -> Result<()> {
         let mut app = App::new(config, session_name);
         app.event_loop_proxy = Some(event_loop.create_proxy());
         app.core.recent_hosts = recent_hosts::load();
-        app.core.remote_config = Some(app::RemoteConnectionConfig {
-            host: host.clone(),
-            port,
-            ssh_port,
-        });
+        app.core
+            .set_connection_target(Some(app::RemoteConnectionConfig {
+                host,
+                port,
+                ssh_port,
+            }));
+        // `--transport` applies to every remote connection of this process.
+        app.transport_override = transport.and_then(|t| t.parse().ok());
         // Recent-host recording is deferred to connect_remote_session()
         // so that only successfully initiated connections get persisted.
         run_gui(event_loop, app, explicit_window)?;
@@ -321,11 +364,40 @@ fn sanitize_remote_hosts(config: &mut LoomConfig) {
     });
 }
 
+/// Resolve a `loomtty remote` target against the saved `[[remote.hosts]]`.
+///
+/// `host` may be a saved entry's `name` (replaced by its `host`) or an SSH
+/// target matching an entry's `host`. Explicit `--port` / `--ssh-port` always
+/// win; otherwise the matched entry's values are used, else the defaults.
+fn resolve_remote_target(
+    hosts: &[loom_config::schema::RemoteHostConfig],
+    host: String,
+    port: Option<u16>,
+    ssh_port: Option<u16>,
+) -> (String, u16, u16) {
+    let saved = hosts
+        .iter()
+        .find(|h| h.name == host)
+        .or_else(|| hosts.iter().find(|h| h.host == host));
+    match saved {
+        Some(h) => (
+            h.host.clone(),
+            port.unwrap_or(h.port),
+            ssh_port.unwrap_or(h.ssh_port),
+        ),
+        None => (
+            host,
+            port.unwrap_or(loom_protocol::transport::DEFAULT_REMOTE_PORT),
+            ssh_port.unwrap_or(22),
+        ),
+    }
+}
+
 fn resolve_session_launch(cli: CliCommand) -> SessionLaunchChoice {
     match cli {
         CliCommand::Default => choose_default_session(),
         CliCommand::New => choose_new_session(),
-        CliCommand::Run { session_name } => SessionLaunchChoice {
+        CliCommand::OpenSession { session_name } => SessionLaunchChoice {
             session_name: validated_session_name(session_name),
             remembers_last_session: true,
         },
@@ -335,23 +407,51 @@ fn resolve_session_launch(cli: CliCommand) -> SessionLaunchChoice {
 }
 
 fn choose_default_session() -> SessionLaunchChoice {
+    choose_local_session(None)
+}
+
+fn choose_local_session(preferred: Option<&str>) -> SessionLaunchChoice {
     let state_dir = loom_protocol::transport::state_dir();
     let saved = loom_session::restore::list_sessions(&state_dir).unwrap_or_default();
-    if let Some(name) = control::query_active_sessions()
-        .into_iter()
-        .find(|name| default_session_candidate(&state_dir, name))
+    let active = control::query_active_sessions();
+    if let Some(name) = preferred
+        && default_session_candidate(&state_dir, name)
+        && active.iter().chain(&saved).any(|s| s == name)
     {
+        return SessionLaunchChoice {
+            session_name: name.to_string(),
+            remembers_last_session: true,
+        };
+    }
+    pick_default_session(&active, read_last_session(), &saved, |name| {
+        default_session_candidate(&state_dir, name)
+    })
+}
+
+/// The most recent running session (`active`, without ephemeral ones),
+/// else the remembered last session if it is saved, else a new name.
+///
+/// A remembered session that only runs is not taken: a running ordinary
+/// session is in `active` already, and what is left is an ephemeral one
+/// (such as `loomtty run`'s, once attached by name), which is never
+/// picked automatically.
+fn pick_default_session(
+    active: &[String],
+    remembered: Option<String>,
+    saved: &[String],
+    candidate: impl Fn(&str) -> bool,
+) -> SessionLaunchChoice {
+    if let Some(name) = active.iter().find(|name| candidate(name)) {
         log::info!("attaching to most recent session: {name}");
         return SessionLaunchChoice {
-            session_name: name,
+            session_name: name.clone(),
             remembers_last_session: true,
         };
     }
 
-    if let Some(name) = read_last_session().filter(|name| {
-        default_session_candidate(&state_dir, name)
-            && (saved.iter().any(|saved_name| saved_name == name) || session_is_running(name))
-    }) {
+    if let Some(name) = remembered
+        .filter(|name| candidate(name) && saved.iter().any(|saved_name| saved_name == name))
+    {
         log::info!("attaching to last local session: {name}");
         return SessionLaunchChoice {
             session_name: name,
@@ -359,7 +459,7 @@ fn choose_default_session() -> SessionLaunchChoice {
         };
     }
 
-    let session_name = loom_session::names::unique_name(&saved);
+    let session_name = loom_session::names::unique_name(saved);
     log::info!("creating new session: {session_name}");
     SessionLaunchChoice {
         session_name,
@@ -394,6 +494,13 @@ fn choose_existing_session(session_name: String) -> SessionLaunchChoice {
     let has_saved = saved.iter().any(|name| name == &session_name);
     let has_running = !has_saved && session_is_running(&session_name);
     if !has_saved && !has_running {
+        if is_run_session(&session_name) {
+            eprintln!(
+                "no run is active: session '{session_name}' appears while `loomtty run` commands run.
+Use `loomtty runs ls` to list runs."
+            );
+            std::process::exit(1);
+        }
         eprintln!(
             "session '{}' does not exist.\nUse `loomtty ls` to list sessions, or `loomtty {}` to create it.",
             session_name, session_name
@@ -413,6 +520,14 @@ fn validated_session_name(session_name: String) -> String {
         std::process::exit(2);
     }
     session_name
+}
+
+/// Whether `name` is the session `loomtty run` opens its panes in.
+fn is_run_session(name: &str) -> bool {
+    let run_session = LoomConfig::load()
+        .map(|config| config.run.session)
+        .unwrap_or_else(|_| loom_session::run::DEFAULT_RUN_SESSION.to_string());
+    name == run_session
 }
 
 fn session_is_running(session_name: &str) -> bool {
@@ -462,35 +577,72 @@ fn run_gui(event_loop: EventLoop<()>, app: App, _explicit_window: bool) -> Resul
 mod tests {
     use super::*;
 
+    fn saved_host(
+        name: &str,
+        host: &str,
+        port: u16,
+        ssh_port: u16,
+    ) -> loom_config::schema::RemoteHostConfig {
+        loom_config::schema::RemoteHostConfig::new(name, host, port, ssh_port)
+    }
+
+    #[test]
+    fn remote_target_uses_saved_host_by_name() {
+        let hosts = vec![saved_host("laptop", "me@10.0.0.2", 7898, 2222)];
+        assert_eq!(
+            resolve_remote_target(&hosts, "laptop".into(), None, None),
+            ("me@10.0.0.2".to_string(), 7898, 2222)
+        );
+    }
+
+    #[test]
+    fn remote_target_uses_saved_host_by_address_and_flags_win() {
+        let hosts = vec![saved_host("laptop", "me@10.0.0.2", 7898, 2222)];
+        assert_eq!(
+            resolve_remote_target(&hosts, "me@10.0.0.2".into(), None, None),
+            ("me@10.0.0.2".to_string(), 7898, 2222)
+        );
+        assert_eq!(
+            resolve_remote_target(&hosts, "me@10.0.0.2".into(), Some(7000), Some(22)),
+            ("me@10.0.0.2".to_string(), 7000, 22)
+        );
+    }
+
+    #[test]
+    fn remote_target_falls_back_to_defaults() {
+        assert_eq!(
+            resolve_remote_target(&[], "me@host".into(), None, None),
+            (
+                "me@host".to_string(),
+                loom_protocol::transport::DEFAULT_REMOTE_PORT,
+                22
+            )
+        );
+    }
+
     fn choose_default_session_for_test(
         active_sessions: Vec<&str>,
         remembered: Option<&str>,
         saved_sessions: Vec<&str>,
     ) -> SessionLaunchChoice {
-        let saved = saved_sessions
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if let Some(name) = active_sessions.into_iter().next() {
-            return SessionLaunchChoice {
-                session_name: name.to_owned(),
-                remembers_last_session: true,
-            };
-        }
+        let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        pick_default_session(
+            &owned(active_sessions),
+            remembered.map(str::to_owned),
+            &owned(saved_sessions),
+            |_| true,
+        )
+    }
 
-        if let Some(name) =
-            remembered.filter(|name| saved.iter().any(|saved_name| saved_name == name))
-        {
-            return SessionLaunchChoice {
-                session_name: name.to_owned(),
-                remembers_last_session: true,
-            };
-        }
-
-        SessionLaunchChoice {
-            session_name: loom_session::names::unique_name(&saved),
-            remembers_last_session: true,
-        }
+    #[test]
+    fn default_launch_never_falls_back_to_a_remembered_run_session() {
+        // `loomtty attach jobs` remembered the run session; it is running
+        // but not saved and not in the (ephemeral-free) active list.
+        let launch = choose_default_session_for_test(Vec::new(), Some("jobs"), vec!["main"]);
+        assert_ne!(launch.session_name, "jobs");
+        assert_ne!(launch.session_name, "main");
+        let launch = choose_default_session_for_test(Vec::new(), Some("main"), vec!["main"]);
+        assert_eq!(launch.session_name, "main");
     }
 
     #[test]
@@ -501,7 +653,7 @@ mod tests {
     #[test]
     fn run_launch_preserves_requested_name() {
         assert_eq!(
-            resolve_session_launch(CliCommand::Run {
+            resolve_session_launch(CliCommand::OpenSession {
                 session_name: "ops".into(),
             }),
             SessionLaunchChoice {

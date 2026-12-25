@@ -1,6 +1,8 @@
 pub mod agent;
 pub mod names;
+pub mod peer;
 pub mod restore;
+pub mod run;
 pub mod save;
 pub mod state;
 pub mod template;

@@ -14,7 +14,10 @@ loom-protocol = { workspace = true }
 loom-session = { workspace = true }
 loom-config = { workspace = true }
 loom-procinfo = { workspace = true }
+loom-kcp = { workspace = true }
+loom-ssh = { workspace = true }
 rmp-serde = { workspace = true }
+serde_json = "1"
 bytes = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }

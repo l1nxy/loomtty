@@ -157,6 +157,7 @@ pub(crate) struct UiFontInit {
 pub(crate) struct App {
     /// Core logic state — platform-agnostic.
     pub core: AppModel,
+    pending_local_attach: Option<Receiver<String>>,
     ime_target: Option<ime::Target>,
     ime_generation: u64,
 
@@ -294,6 +295,9 @@ pub(crate) struct App {
     /// can trigger `Cancelled` mid-connect. Exists only while the active slot
     /// is still in a transient `!connected` state — slot switches drop it.
     pub connection_cancel: Option<Arc<tokio::sync::Notify>>,
+    /// `loomtty remote --transport`: overrides the configured transport for
+    /// every remote connection this process opens.
+    pub transport_override: Option<loom_config::schema::RemoteTransport>,
 
     /// Redraw-gating ticker for the new `loom-ui` animation layer.
     ///
@@ -566,6 +570,7 @@ impl App {
         let core = AppModel::new(config, session_name);
         App {
             core,
+            pending_local_attach: None,
             window: None,
             native_window_chrome: false,
             #[cfg(target_os = "macos")]
@@ -643,6 +648,7 @@ impl App {
             gestures: loom_app::app::GestureState {
                 scroll_accum: 0.0,
                 scroll_lines_accum: 0.0,
+                scroll_pixels_accum: 0.0,
                 row_active: false,
                 row_start: 0,
             },
@@ -651,6 +657,7 @@ impl App {
             last_focus_follows_mouse: None,
             last_frame: Instant::now(),
             connection_cancel: None,
+            transport_override: None,
             motion_ticker: Arc::new(loom_motion::Ticker::new()),
             ui_taffy_tree: std::cell::RefCell::new(taffy::TaffyTree::new()),
             // 256 KB initial chunk — enough for a typical chrome paint
@@ -678,10 +685,17 @@ impl App {
         let proxy = self.event_loop_proxy.clone();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let (tx, rx) = if let Some(ref rc) = self.core.remote_config {
+            let opts = crate::remote_kcp::options_for(
+                &self.core.config.remote,
+                self.transport_override,
+                &rc.host,
+                rc.port,
+            );
             crate::connection::connect_remote(
                 &rc.host,
                 rc.port,
                 rc.ssh_port,
+                opts,
                 viewport,
                 proxy,
                 cancel.clone(),
@@ -783,21 +797,67 @@ impl App {
                 ssh_port: *ssh_port,
             }),
         };
+    }
 
-        // Clear caches — they'll be rebuilt on next render
-        self.clear_render_caches();
-
-        // Update window title
-        let suffix = match &self.core.remote_config {
-            Some(rc) => format!(" (remote: {})", rc.host),
-            None => String::new(),
-        };
-        if let Some(w) = &self.window {
-            w.set_title(&format!(
-                "{} [{}]{}",
-                self.core.config.window.title, self.core.session_name, suffix
-            ));
+    /// A remote-only tab has no local channel. Resolve the session on a
+    /// worker: the local control socket can take seconds to respond.
+    fn request_local_session(&mut self) {
+        if self.pending_local_attach.is_some() {
+            return;
         }
+        let preferred = self.core.local_session_hint.clone();
+        let proxy = self.event_loop_proxy.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.pending_local_attach = Some(rx);
+        std::thread::spawn(move || {
+            let name = crate::choose_local_session(preferred.as_deref()).session_name;
+            if tx.send(name).is_ok()
+                && let Some(proxy) = proxy
+            {
+                let _ = proxy.send_event(());
+            }
+        });
+    }
+
+    fn attach_local_session(&mut self, session_name: String) {
+        if self.core.remote_config.is_none() || self.core.background_slots.contains_key("local") {
+            return;
+        }
+        // Do not move the live remote until the local I/O thread has started.
+        let mut viewport = self.current_viewport();
+        viewport.session_name = session_name.clone();
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        match crate::connection::connect_or_spawn(
+            &session_name,
+            viewport,
+            self.event_loop_proxy.clone(),
+            cancel.clone(),
+        ) {
+            Ok((tx, rx)) => {
+                self.activate_new_local(session_name, tx, rx);
+                self.connection_cancel = Some(cancel);
+            }
+            Err(err) => {
+                log::error!("could not attach to local session: {err}");
+                self.send_desktop_notification("Local connection failed", &err.to_string());
+            }
+        }
+    }
+
+    fn activate_new_local(
+        &mut self,
+        session_name: String,
+        tx: Sender<ClientMessage>,
+        rx: Receiver<ServerEvent>,
+    ) {
+        self.background_current_slot();
+        self.core.set_connection_target(None);
+        self.core.local_session_hint = None;
+        self.core.session_name = session_name;
+        self.core.server_tx = Some(tx);
+        self.core.server_rx = Some(rx);
+        self.core.last_disconnect_reason = None;
+        self.finish_slot_switch();
     }
 
     /// Switch to a background connection slot by ID.
@@ -812,6 +872,13 @@ impl App {
         // Clean up cached session data for this slot
         self.core.cached_slot_sessions.remove(target_id);
 
+        self.background_current_slot();
+        self.restore_from_slot(target);
+        self.finish_slot_switch();
+    }
+
+    fn background_current_slot(&mut self) {
+        self.pending_local_attach = None;
         // Close transient UI state before saving — these are interactive
         // overlays that don't belong to a specific connection.
         if self.core.overview.active {
@@ -834,10 +901,23 @@ impl App {
                 .background_slots
                 .insert(current.id.clone(), current);
         }
+    }
 
-        // Restore target
-        self.restore_from_slot(target);
+    fn finish_slot_switch(&mut self) {
+        // Clear caches — they'll be rebuilt on next render
+        self.clear_render_caches();
 
+        // Update window title
+        let suffix = match &self.core.remote_config {
+            Some(rc) => format!(" (remote: {})", rc.host),
+            None => String::new(),
+        };
+        if let Some(w) = &self.window {
+            w.set_title(&format!(
+                "{} [{}]{}",
+                self.core.config.window.title, self.core.session_name, suffix
+            ));
+        }
         // Reset transient UI/interaction state that doesn't belong to the
         // restored slot — overview, drag, hover, gestures, etc.
         self.core.overview.active = false;
@@ -864,6 +944,7 @@ impl App {
         self.gestures = GestureState {
             scroll_accum: 0.0,
             scroll_lines_accum: 0.0,
+            scroll_pixels_accum: 0.0,
             row_active: false,
             row_start: 0,
         };
@@ -922,7 +1003,12 @@ impl App {
             return;
         }
 
-        let slot_id = format!("remote:{}:{}", host, port);
+        let remote = RemoteConnectionConfig {
+            host: host.clone(),
+            port,
+            ssh_port,
+        };
+        let slot_id = remote.slot_id();
 
         // Fresh attempt starts with no stale error hanging over the UI.
         self.core.last_disconnect_reason = None;
@@ -936,21 +1022,11 @@ impl App {
             return;
         }
 
-        // Save current state to background
-        if let Some(current) = self.save_current_to_slot() {
-            self.core
-                .background_slots
-                .insert(current.id.clone(), current);
-        }
+        self.background_current_slot();
 
         // Set up new remote connection
-        self.core.remote_config = Some(RemoteConnectionConfig {
-            host: host.clone(),
-            port,
-            ssh_port,
-        });
+        self.core.set_connection_target(Some(remote));
         self.core.session_name = session_name;
-        self.core.active_slot_id = slot_id;
 
         let viewport = self.current_viewport();
         match self.connect(viewport) {
@@ -996,6 +1072,22 @@ impl App {
     /// most-recent, then `"default"`). The palette stays open in loading
     /// state until the query result arrives.
     pub fn connect_remote_from_input(&mut self, input: &str) {
+        // A saved `[[remote.hosts]]` entry typed by name or by its exact
+        // host connects with that entry's ports, same as picking its row.
+        let typed = input.trim();
+        if let Some(saved) = self
+            .core
+            .config
+            .remote
+            .hosts
+            .iter()
+            .find(|h| h.name == typed || h.host == typed)
+            .cloned()
+        {
+            self.start_remote_auto_connect(saved.host, saved.port, saved.ssh_port);
+            return;
+        }
+
         let target = match crate::remote_validate::parse_input(input, 22) {
             Ok(t) => t,
             Err(e) => {
@@ -1013,7 +1105,17 @@ impl App {
             Some(u) => format!("{u}@{}", target.host),
             None => target.host,
         };
-        let port = loom_protocol::transport::DEFAULT_REMOTE_PORT;
+        // `host:N` in the prompt is the SSH port; the loomtty port comes from
+        // a saved entry for this host when there is one.
+        let port = self
+            .core
+            .config
+            .remote
+            .hosts
+            .iter()
+            .find(|h| h.host == host_arg)
+            .map(|h| h.port)
+            .unwrap_or(loom_protocol::transport::DEFAULT_REMOTE_PORT);
         self.start_remote_auto_connect(host_arg, port, target.ssh_port);
     }
 

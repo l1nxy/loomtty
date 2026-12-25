@@ -2,11 +2,13 @@ pub mod capture;
 pub mod cell;
 pub mod colors;
 mod notify;
+mod run;
 mod snapshot;
 pub mod types;
 
 pub use cell::{pack_cell, pack_color};
 pub use colors::TerminalColors;
+pub use run::{RUN_DRAIN_CAP, RUN_FEED_SLICE, RunOutput, RunPaneStatus};
 pub use types::{ImagePlacement, PaneId, PromptMark, PromptMarkRing, SemanticZone, ShellState};
 
 use alacritty_terminal::event::{Event, WindowSize};
@@ -135,6 +137,8 @@ pub struct Pane {
     notifications_pending: Vec<(String, String)>,
     last_notification_time: Option<std::time::Instant>,
     password_input: bool,
+    /// Run-pane state (`loomtty run`); `None` for ordinary panes.
+    run: Option<run::RunPane>,
 }
 
 impl Pane {
@@ -176,6 +180,10 @@ impl Pane {
             Some(notify) => Pty::spawn_with_notify(cols, rows, shell, command, cwd, notify)?,
             None => Pty::spawn_with_opts(cols, rows, shell, command, cwd)?,
         };
+        Ok(Self::from_pty(id, cols, rows, pty))
+    }
+
+    fn from_pty(id: PaneId, cols: u16, rows: u16, pty: Pty) -> Self {
         let size = TermSize {
             cols: cols as usize,
             rows: rows as usize,
@@ -188,7 +196,7 @@ impl Pane {
         let (event_listener, event_rx) = PtyEventListener::new();
         let term = Term::new(config, &size, event_listener);
 
-        Ok(Pane {
+        Pane {
             id,
             title: String::new(),
             notifications_pending: Vec::new(),
@@ -217,7 +225,8 @@ impl Pane {
             parsers: ParserSuite::new(),
             images: ImageStore::new(),
             events: PendingEvents::new(),
-        })
+            run: None,
+        }
     }
 
     pub fn init_colors(&mut self, colors: &TerminalColors) {
@@ -242,7 +251,11 @@ impl Pane {
 
         let data_processed = self.drain_and_parse_pty();
         self.process_terminal_events();
-        self.check_pty_exit();
+        if self.run.is_some() {
+            self.advance_run_phase();
+        } else {
+            self.check_pty_exit();
+        }
 
         if data_processed {
             self.dirty = true;
@@ -282,29 +295,35 @@ impl Pane {
             }
         }
         for chunk in chunks {
-            let abs_line_at_chunk_start = self.current_abs_line();
-            let osc133_events = self.parsers.scan_control(chunk);
-            for event in osc133_events {
-                self.apply_osc133_event(event, abs_line_at_chunk_start);
-            }
-            self.scan_osc_notifications(chunk);
-
-            self.processor.advance(&mut self.term, chunk);
-            let cursor = self.term.grid().cursor.point;
-            let cursor_col = cursor.column.0 as u16;
-            let cursor_row = cursor.line.0.max(0) as u16;
-
-            let (kitty_result, sixel_placements) =
-                self.parsers
-                    .scan_images(chunk, cursor_col, cursor_row, self.images.active_mut());
-            if kitty_result.deleted {
-                self.images.clear_on_delete();
-            }
-            self.images.add_placements(kitty_result.placements);
-            self.images.add_placements(sixel_placements);
+            self.feed_chunk(chunk);
         }
 
         self.images.cap_active();
+    }
+
+    /// Apply one PTY chunk (or, for run panes, one piece of it) to the
+    /// parsers and the terminal.
+    fn process_one_chunk(&mut self, chunk: &[u8]) {
+        let abs_line_at_chunk_start = self.current_abs_line();
+        let osc133_events = self.parsers.scan_control(chunk);
+        for event in osc133_events {
+            self.apply_osc133_event(event, abs_line_at_chunk_start);
+        }
+        self.scan_osc_notifications(chunk);
+
+        self.processor.advance(&mut self.term, chunk);
+        let cursor = self.term.grid().cursor.point;
+        let cursor_col = cursor.column.0 as u16;
+        let cursor_row = cursor.line.0.max(0) as u16;
+
+        let (kitty_result, sixel_placements) =
+            self.parsers
+                .scan_images(chunk, cursor_col, cursor_row, self.images.active_mut());
+        if kitty_result.deleted {
+            self.images.clear_on_delete();
+        }
+        self.images.add_placements(kitty_result.placements);
+        self.images.add_placements(sixel_placements);
     }
 
     /// Absolute grid line of the current cursor position. "Absolute" here
@@ -386,7 +405,9 @@ impl Pane {
                     }
                 }
                 Event::Bell => self.events.bell = true,
-                Event::Exit | Event::ChildExit(_) => self.exited = true,
+                // Run panes finish through `advance_run_phase` only, after
+                // their output was drained.
+                Event::Exit | Event::ChildExit(_) if self.run.is_none() => self.exited = true,
                 _ => {}
             }
         }
@@ -484,7 +505,7 @@ impl Pane {
     // ── PTY write ────────────────────────────────────────────────────
 
     pub fn write_to_pty(&mut self, data: &[u8]) {
-        if self.exited {
+        if self.exited || self.run.as_ref().is_some_and(|run| !run.accepts_input()) {
             return;
         }
         if let Err(e) = self.pty.write(data) {
@@ -536,6 +557,7 @@ impl Pane {
         if cols == self.cols && rows == self.rows {
             return;
         }
+        self.run_before_resize(rows);
         self.cols = cols;
         self.rows = rows;
         self.pty.resize(cols, rows);
@@ -544,6 +566,7 @@ impl Pane {
             cols: cols as usize,
             rows: rows as usize,
         });
+        self.run_after_resize();
         self.dirty = true;
     }
 
@@ -741,5 +764,7 @@ impl Pane {
     }
 }
 
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;

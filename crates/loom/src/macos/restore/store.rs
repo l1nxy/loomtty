@@ -65,6 +65,8 @@ pub struct Remote {
 pub struct Tab {
     pub session: String,
     pub remote: Option<Remote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_session: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,6 +104,10 @@ impl Snapshot {
                     && group.selected < group.tabs.len()
                     && group.tabs.iter().all(|tab| {
                         loom_session::names::validate_name(&tab.session).is_ok()
+                            && tab
+                                .local_session
+                                .as_ref()
+                                .is_none_or(|name| loom_session::names::validate_name(name).is_ok())
                             && tab.remote.as_ref().is_none_or(|remote| {
                                 crate::remote_validate::validate_fields(
                                     &remote.host,
@@ -242,6 +248,7 @@ mod tests {
                 tabs: vec![Tab {
                     session: "work".into(),
                     remote: None,
+                    local_session: None,
                 }],
                 selected: 0,
                 minimized: false,
@@ -249,6 +256,29 @@ mod tests {
                 fullscreen: false,
             }],
         }
+    }
+
+    #[test]
+    fn remote_tab_accepts_legacy_state_and_roundtrips_local_session() {
+        let mut snapshot = sample();
+        let tab = &mut snapshot.groups[0].tabs[0];
+        tab.remote = Some(Remote {
+            host: "dev".into(),
+            port: 7890,
+            ssh_port: 22,
+        });
+        let old = serde_json::to_value(&snapshot).unwrap();
+        assert!(old["groups"][0]["tabs"][0].get("local_session").is_none());
+        assert_eq!(serde_json::from_value::<Snapshot>(old).unwrap(), snapshot);
+        snapshot.groups[0].tabs[0].local_session = Some("local-work".into());
+        assert!(snapshot.valid());
+        let saved = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Snapshot>(&saved).unwrap(),
+            snapshot
+        );
+        snapshot.groups[0].tabs[0].local_session = Some("../invalid".into());
+        assert!(!snapshot.valid());
     }
 
     #[test]

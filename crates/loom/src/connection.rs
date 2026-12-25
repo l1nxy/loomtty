@@ -2,16 +2,12 @@ use crossbeam_channel::{Receiver, Sender};
 use loom_protocol::codec;
 use loom_protocol::message::*;
 use loom_protocol::transport;
+use loom_ssh::{STDERR_TAIL_CAP, SshTunnel};
 use std::io;
 use std::sync::{Arc, Mutex};
 use winit::event_loop::EventLoopProxy;
 
 pub use loom_app::app::{DisconnectReason, RemoteProbeResult, RemoteQueryResult, ServerEvent};
-
-/// Max bytes of ssh stderr to retain for error classification. 8 KiB comfortably
-/// covers the multi-line error messages openssh emits and caps memory if the
-/// far end decides to spew.
-const STDERR_TAIL_CAP: usize = 8 * 1024;
 
 /// Grace window for receiving the first protocol byte. If the server hello
 /// hasn't arrived within this window, the handshake is treated as timed out
@@ -58,7 +54,7 @@ fn classify_disconnect(
 /// Classify an ssh stderr tail into a `DisconnectReason`. Anchored to the
 /// canonical OpenSSH error strings so we don't chase locale-translated text —
 /// those are stable across versions.
-fn classify_ssh_stderr(tail: &str) -> Option<DisconnectReason> {
+pub(crate) fn classify_ssh_stderr(tail: &str) -> Option<DisconnectReason> {
     let lower = tail.to_ascii_lowercase();
     // Keep a short human summary rather than the whole ring buffer.
     let summary = tail
@@ -88,113 +84,6 @@ fn classify_ssh_stderr(tail: &str) -> Option<DisconnectReason> {
     None
 }
 
-/// Shared handle to a bounded ring buffer of the most recent ssh stderr bytes.
-#[derive(Clone, Default)]
-struct StderrTail(Arc<Mutex<Vec<u8>>>);
-
-impl StderrTail {
-    fn snapshot(&self) -> String {
-        let guard = self.0.lock().unwrap();
-        String::from_utf8_lossy(&guard).into_owned()
-    }
-}
-
-/// Drain an `AsyncRead` into the shared tail buffer, keeping only the last
-/// `STDERR_TAIL_CAP` bytes. Completes when the stream closes.
-async fn drain_stderr<R>(mut reader: R, tail: StderrTail)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut guard = tail.0.lock().unwrap();
-                guard.extend_from_slice(&buf[..n]);
-                if guard.len() > STDERR_TAIL_CAP {
-                    let drop = guard.len() - STDERR_TAIL_CAP;
-                    guard.drain(..drop);
-                }
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-/// A spawned ssh stdio-tunnel with its stderr drain task already running.
-/// Centralizes the "pipe + drain + kill + wait" dance so `connect_remote`
-/// and `probe_remote` can't drift on the details (stderr must be read or
-/// ssh blocks; kill must precede wait; the drain task must be awaited
-/// before snapshotting the tail).
-struct SshTunnel {
-    child: tokio::process::Child,
-    stdin: Option<tokio::process::ChildStdin>,
-    stdout: Option<tokio::process::ChildStdout>,
-    stderr_task: tokio::task::JoinHandle<()>,
-    tail: StderrTail,
-}
-
-impl SshTunnel {
-    /// Spawn `ssh -p PORT -W localhost:REMOTE [extra_opts…] -- HOST` with
-    /// all three std streams piped. `extra_opts` is forwarded verbatim
-    /// between the base forwarding flags and the `--` separator.
-    async fn spawn(
-        host: &str,
-        remote_port: u16,
-        ssh_port: u16,
-        extra_opts: &[&str],
-    ) -> io::Result<Self> {
-        let mut cmd = tokio::process::Command::new("ssh");
-        cmd.args(["-p", &ssh_port.to_string()])
-            .args(["-W", &format!("localhost:{remote_port}")])
-            .args(extra_opts)
-            .arg("--")
-            .arg(host)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // Harden against future early-returns / panics between spawn and
-            // shutdown: without this the ssh child would linger until the
-            // tokio runtime tears down.
-            .kill_on_drop(true);
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().expect("stdin piped");
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
-        let tail = StderrTail::default();
-        let stderr_task = tokio::spawn(drain_stderr(stderr, tail.clone()));
-        Ok(SshTunnel {
-            child,
-            stdin: Some(stdin),
-            stdout: Some(stdout),
-            stderr_task,
-            tail,
-        })
-    }
-
-    /// Consume the stdio pair so the caller can hand them to a protocol
-    /// helper. Callable once.
-    fn take_stdio(&mut self) -> (tokio::process::ChildStdin, tokio::process::ChildStdout) {
-        (
-            self.stdin.take().expect("stdio already taken"),
-            self.stdout.take().expect("stdio already taken"),
-        )
-    }
-
-    /// Kill ssh, wait for it to exit, await the stderr drain, and return the
-    /// exit status alongside the trimmed tail. Invariant: after this returns,
-    /// no background resources from this tunnel are still running.
-    async fn shutdown(mut self) -> (Option<std::process::ExitStatus>, String) {
-        let _ = self.child.kill().await;
-        let exit_status = self.child.wait().await.ok();
-        let _ = self.stderr_task.await;
-        let snapshot = self.tail.snapshot();
-        (exit_status, snapshot.trim().to_string())
-    }
-}
-
 /// Run the protocol IO loop over any AsyncRead + AsyncWrite pair.
 /// Performs handshake, spawns writer task, runs reader loop.
 ///
@@ -209,11 +98,16 @@ async fn run_protocol_io<R, W>(
     msg_rx: crossbeam_channel::Receiver<ClientMessage>,
     event_tx: crossbeam_channel::Sender<ServerEvent>,
     wake_proxy: Option<EventLoopProxy<()>>,
+    flow_tx: Option<crossbeam_channel::Sender<ClientMessage>>,
 ) -> Result<(), DisconnectReason>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // Count every byte received so remote connections can report progress
+    // (`FlowAck`): the server then keeps at most a bounded window of data
+    // in flight instead of filling ssh / kernel buffers.
+    let (reader, received) = crate::remote_kcp::CountingReader::new(reader);
     let mut reader = tokio::io::BufReader::new(reader);
     let mut writer = tokio::io::BufWriter::new(writer);
 
@@ -263,10 +157,55 @@ where
         }
     });
 
+    // FlowAck: cumulative frame bytes after the ServerHello, sent every
+    // 16 KiB from the reader loop and at most 50 ms after unacknowledged
+    // data by a small ticker. Sent from this IO thread, never the UI.
+    let acked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let frame_bytes = {
+        let received = received.clone();
+        move || {
+            received
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(codec::SERVER_HELLO_LEN as u64)
+        }
+    };
+    let send_flow_ack = {
+        let acked = acked.clone();
+        let flow_tx = flow_tx.clone();
+        move |received: u64| {
+            if let Some(tx) = &flow_tx
+                && received > acked.load(std::sync::atomic::Ordering::Relaxed)
+                && tx.try_send(ClientMessage::FlowAck { received }).is_ok()
+            {
+                acked.store(received, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
+    let flow_ticker = flow_tx.is_some().then(|| {
+        let send_flow_ack = send_flow_ack.clone();
+        let frame_bytes = frame_bytes.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(FLOW_ACK_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                send_flow_ack(frame_bytes());
+            }
+        })
+    });
+
     // Reader loop — reuse a single buffer across frames to avoid per-frame allocation.
     let mut frame_buf = Vec::with_capacity(64 * 1024);
     let mut exit: Result<(), DisconnectReason> = Ok(());
     loop {
+        if flow_tx.is_some() {
+            let received = frame_bytes();
+            if received.saturating_sub(acked.load(std::sync::atomic::Ordering::Relaxed))
+                >= FLOW_ACK_BYTES
+            {
+                send_flow_ack(received);
+            }
+        }
         match codec::read_frame_reuse(&mut reader, &mut frame_buf).await {
             Ok(codec::Frame::ServerMsg(msg)) => {
                 if event_tx.send(ServerEvent::Control(msg)).is_err() {
@@ -308,8 +247,16 @@ where
     }
 
     write_handle.abort();
+    if let Some(t) = flow_ticker {
+        t.abort();
+    }
     exit
 }
+
+/// FlowAck cadence: every this many received bytes...
+const FLOW_ACK_BYTES: u64 = 16 * 1024;
+/// ...or this long after unacknowledged data arrived.
+const FLOW_ACK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Connect to a running server session, or spawn a new one.
 /// Returns channels for bidirectional communication. `cancel` can be notified
@@ -376,6 +323,7 @@ pub fn connect_or_spawn(
                         msg_rx,
                         event_tx.clone(),
                         wake_proxy.clone(),
+                        None,
                     ) => match r {
                         Ok(()) => DisconnectReason::RemoteEof,
                         Err(r) => r,
@@ -392,12 +340,15 @@ pub fn connect_or_spawn(
     Ok((msg_tx, event_rx))
 }
 
-/// Connect to a remote loom-server via SSH stdio proxy tunnel. `cancel` can
-/// be notified to kill the ssh child and surface `DisconnectReason::Cancelled`.
+/// Connect to a remote loom-server. SSH (`ssh -W`) is always the bootstrap
+/// channel; depending on `opts.transport` the data path is then upgraded to
+/// the encrypted UDP (KCP) transport. `cancel` can be notified to kill the
+/// ssh child and surface `DisconnectReason::Cancelled`.
 pub fn connect_remote(
     host: &str,
     remote_port: u16,
     ssh_port: u16,
+    opts: crate::remote_kcp::RemoteTransportOptions,
     viewport: codec::ClientHello,
     wake_proxy: Option<EventLoopProxy<()>>,
     cancel: Arc<tokio::sync::Notify>,
@@ -418,6 +369,7 @@ pub fn connect_remote(
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<ServerEvent>();
 
     let host = host.to_string();
+    let flow_tx = msg_tx.clone();
 
     std::thread::Builder::new()
         .name("remote-io".into())
@@ -428,52 +380,25 @@ pub fn connect_remote(
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
-                let spawn_started = std::time::Instant::now();
-                let mut tunnel = match SshTunnel::spawn(&host, remote_port, ssh_port, &[]).await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        log::error!("failed to spawn ssh: {e}");
-                        let reason = if e.kind() == io::ErrorKind::NotFound {
-                            DisconnectReason::SshNotFound
-                        } else {
-                            DisconnectReason::SshSpawnFailed(e.to_string())
-                        };
-                        let _ = event_tx.send(ServerEvent::Disconnected(reason));
-                        if let Some(ref proxy) = wake_proxy {
-                            let _ = proxy.send_event(());
-                        }
-                        return;
-                    }
+                let target = RemoteTarget {
+                    host: &host,
+                    remote_port,
+                    ssh_port,
+                    opts: &opts,
                 };
-
-                let (stdin, stdout) = tunnel.take_stdio();
-                // Race the protocol loop against the cancel notify so Esc
-                // during "Connecting" takes effect immediately instead of
-                // waiting for an ssh timeout.
-                let (proto_result, cancelled) = tokio::select! {
-                    r = run_protocol_io(
-                        stdout,
-                        stdin,
-                        &viewport,
-                        msg_rx,
-                        event_tx.clone(),
-                        wake_proxy.clone(),
-                    ) => (r, false),
-                    _ = cancel.notified() => (Ok(()), true),
-                };
-                let (exit_status, stderr_trimmed) = tunnel.shutdown().await;
-
-                let reason = if cancelled {
-                    DisconnectReason::Cancelled
-                } else {
-                    classify_disconnect(
-                        proto_result,
-                        &stderr_trimmed,
-                        exit_status,
-                        spawn_started.elapsed(),
-                    )
-                };
-
+                // `remote_session` races every phase against `cancel`, so Esc
+                // during "Connecting" takes effect immediately, and a live UDP
+                // session still gets to send CLOSE before this runtime ends.
+                let reason = remote_session(
+                    target,
+                    &viewport,
+                    msg_rx,
+                    event_tx.clone(),
+                    wake_proxy.clone(),
+                    flow_tx,
+                    &cancel,
+                )
+                .await;
                 let _ = event_tx.send(ServerEvent::Disconnected(reason));
                 if let Some(ref proxy) = wake_proxy {
                     let _ = proxy.send_event(());
@@ -482,6 +407,363 @@ pub fn connect_remote(
         })?;
 
     Ok((msg_tx, event_rx))
+}
+
+#[derive(Clone, Copy)]
+struct RemoteTarget<'a> {
+    host: &'a str,
+    remote_port: u16,
+    ssh_port: u16,
+    opts: &'a crate::remote_kcp::RemoteTransportOptions,
+}
+
+/// Outcome of offering the KCP upgrade over a fresh ssh tunnel.
+enum Negotiated {
+    /// UDP path established and selected; the tunnel can be closed.
+    Kcp(loom_kcp::KcpStream),
+    /// Continue on the tunnel (refused, punch failed, or never offered);
+    /// the next bytes on it are the normal ClientHello. `server_replied`:
+    /// the server answered the upgrade request, so it is new enough to
+    /// understand `FlowAck`.
+    Stream { server_replied: bool },
+    /// The tunnel closed before an UpgradeReply: a server without KCP
+    /// support, or ssh itself failed (decided from its stderr).
+    ClosedBeforeReply,
+    /// Forced `kcp` transport could not be used.
+    Unavailable(String),
+}
+
+fn ssh_spawn_reason(e: io::Error) -> DisconnectReason {
+    log::error!("failed to spawn ssh: {e}");
+    if e.kind() == io::ErrorKind::NotFound {
+        DisconnectReason::SshNotFound
+    } else {
+        DisconnectReason::SshSpawnFailed(e.to_string())
+    }
+}
+
+/// One remote connection attempt, from spawning ssh to the end of the
+/// protocol loop. Returns the reason to report.
+async fn remote_session(
+    target: RemoteTarget<'_>,
+    viewport: &codec::ClientHello,
+    msg_rx: crossbeam_channel::Receiver<ClientMessage>,
+    event_tx: crossbeam_channel::Sender<ServerEvent>,
+    wake_proxy: Option<EventLoopProxy<()>>,
+    flow_tx: Sender<ClientMessage>,
+    cancel: &tokio::sync::Notify,
+) -> DisconnectReason {
+    let spawn_started = std::time::Instant::now();
+    // Cancelling while connecting drops the future, which kills ssh
+    // (kill_on_drop) and stops any half-established UDP session.
+    let path = tokio::select! {
+        p = establish_data_path(target, spawn_started) => p,
+        _ = cancel.notified() => return DisconnectReason::Cancelled,
+    };
+    match path {
+        DataPath::Done(reason) => reason,
+        DataPath::Kcp(stream) => {
+            run_kcp_session(
+                stream, viewport, msg_rx, event_tx, wake_proxy, flow_tx, cancel,
+            )
+            .await
+        }
+        DataPath::Ssh {
+            mut tunnel,
+            flow_ack,
+        } => {
+            let (stdin, stdout) = tunnel.take_stdio();
+            if !flow_ack {
+                log::debug!(
+                    "remote {}: server not known to support FlowAck",
+                    target.host
+                );
+            }
+            let (proto_result, cancelled) = tokio::select! {
+                r = run_protocol_io(
+                    stdout,
+                    stdin,
+                    viewport,
+                    msg_rx,
+                    event_tx,
+                    wake_proxy,
+                    flow_ack.then_some(flow_tx),
+                ) => (r, false),
+                _ = cancel.notified() => (Ok(()), true),
+            };
+            let (exit_status, stderr_trimmed) = tunnel.shutdown().await;
+            if cancelled {
+                return DisconnectReason::Cancelled;
+            }
+            classify_disconnect(
+                proto_result,
+                &stderr_trimmed,
+                exit_status,
+                spawn_started.elapsed(),
+            )
+        }
+    }
+}
+
+/// Where the loomtty protocol of a remote connection will run.
+enum DataPath {
+    Kcp(loom_kcp::KcpStream),
+    /// The SSH stream. `flow_ack`: the server is known to understand
+    /// `FlowAck` (an older server drops the connection on it).
+    Ssh {
+        tunnel: Box<SshTunnel>,
+        flow_ack: bool,
+    },
+    /// The attempt already failed with this reason.
+    Done(DisconnectReason),
+}
+
+/// Spawn ssh and, unless the transport is `ssh`, offer the UDP upgrade.
+async fn establish_data_path(
+    target: RemoteTarget<'_>,
+    spawn_started: std::time::Instant,
+) -> DataPath {
+    use crate::remote_kcp::{
+        cache_key, effective_transport, forget_flow_capable, is_flow_capable, remember_fallback,
+        remember_flow_capable,
+    };
+    use loom_config::schema::RemoteTransport;
+
+    let key = cache_key(target.host, target.remote_port);
+    let ssh_path = |tunnel: SshTunnel, server_replied: bool| {
+        if server_replied {
+            remember_flow_capable(&key);
+        }
+        DataPath::Ssh {
+            tunnel: Box::new(tunnel),
+            flow_ack: server_replied || is_flow_capable(&key),
+        }
+    };
+    let mode = effective_transport(target.opts.transport, &key);
+    // `ssh -G` + DNS run while ssh connects.
+    let udp_targets = (mode != RemoteTransport::Ssh).then(|| {
+        let host = target.host.to_string();
+        let udp_host = target.opts.udp_host.clone();
+        let ssh_port = target.ssh_port;
+        tokio::spawn(async move {
+            crate::remote_kcp::resolve_udp_targets(&host, ssh_port, udp_host.as_deref()).await
+        })
+    });
+    let spawn = || SshTunnel::spawn(target.host, target.remote_port, target.ssh_port, &[]);
+    let mut tunnel = match spawn().await {
+        Ok(t) => t,
+        Err(e) => return DataPath::Done(ssh_spawn_reason(e)),
+    };
+    let Some(udp_targets) = udp_targets else {
+        return ssh_path(tunnel, false);
+    };
+    let udp_targets = udp_targets.await.unwrap_or_default();
+    let negotiated = {
+        let (stdin, stdout) = tunnel.stdio_mut();
+        negotiate_kcp(stdin, stdout, &udp_targets, target.opts, mode, &key).await
+    };
+    match negotiated {
+        Negotiated::Kcp(stream) => {
+            remember_flow_capable(&key);
+            let _ = tunnel
+                .close_gracefully(std::time::Duration::from_secs(3))
+                .await;
+            log::info!(
+                "remote {}: data path on UDP (KCP), established in {} ms",
+                target.host,
+                spawn_started.elapsed().as_millis()
+            );
+            DataPath::Kcp(stream)
+        }
+        Negotiated::Stream { server_replied } => {
+            log::info!("remote {}: data path on the SSH stream", target.host);
+            ssh_path(tunnel, server_replied)
+        }
+        Negotiated::Unavailable(why) => {
+            let (_exit, stderr) = tunnel.shutdown().await;
+            DataPath::Done(
+                classify_ssh_stderr(&stderr).unwrap_or(DisconnectReason::TransportUnavailable(why)),
+            )
+        }
+        Negotiated::ClosedBeforeReply => {
+            let (exit, stderr) = tunnel.shutdown().await;
+            if let Some(reason) = classify_ssh_stderr(&stderr) {
+                return DataPath::Done(reason);
+            }
+            if exit.is_some_and(|s| !s.success()) && !stderr.is_empty() {
+                return DataPath::Done(classify_disconnect(
+                    Ok(()),
+                    &stderr,
+                    exit,
+                    spawn_started.elapsed(),
+                ));
+            }
+            if mode == RemoteTransport::Kcp {
+                return DataPath::Done(DisconnectReason::TransportUnavailable(
+                    "the server closed the connection on the upgrade request \
+                     (a loomtty-server without KCP support?)"
+                        .into(),
+                ));
+            }
+            // A server that predates the upgrade: plain ssh from now on.
+            log::info!(
+                "remote {}: server does not support the UDP transport; using SSH",
+                target.host
+            );
+            remember_fallback(&key);
+            forget_flow_capable(&key);
+            match spawn().await {
+                Ok(t) => ssh_path(t, false),
+                Err(e) => DataPath::Done(ssh_spawn_reason(e)),
+            }
+        }
+    }
+}
+
+/// Offer the UDP upgrade on a fresh tunnel. `mode` is `Auto` or `Kcp`.
+async fn negotiate_kcp<W, R>(
+    stdin: &mut W,
+    stdout: &mut R,
+    udp_targets: &[std::net::Ipv4Addr],
+    opts: &crate::remote_kcp::RemoteTransportOptions,
+    mode: loom_config::schema::RemoteTransport,
+    cache_key: &str,
+) -> Negotiated
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use loom_config::schema::RemoteTransport;
+    use loom_kcp::bootstrap::{self, SELECT_KCP, SELECT_STREAM};
+    use tokio::io::AsyncWriteExt;
+
+    let forced = mode == RemoteTransport::Kcp;
+    let not_offered = |why: String, server_replied: bool| {
+        if forced {
+            Negotiated::Unavailable(why)
+        } else {
+            log::info!("UDP transport not attempted: {why}");
+            Negotiated::Stream { server_replied }
+        }
+    };
+    let Some(&server_ip) = udp_targets.first() else {
+        return not_offered(
+            "no IPv4 address for the server (set `udp_host`?)".into(),
+            false,
+        );
+    };
+    let endpoint = match loom_kcp::ClientEndpoint::bind() {
+        Ok(e) => e,
+        Err(e) => return not_offered(format!("cannot bind a UDP socket: {e}"), false),
+    };
+    let candidate = match endpoint.advertise_for(server_ip) {
+        Ok(c) => c,
+        Err(e) => return not_offered(format!("no local address toward {server_ip}: {e}"), false),
+    };
+    let request = loom_kcp::UpgradeRequest {
+        candidates: vec![candidate],
+    };
+    if bootstrap::write_request(stdin, &request).await.is_err() {
+        return Negotiated::ClosedBeforeReply;
+    }
+    let reply = match tokio::time::timeout(HANDSHAKE_GRACE, bootstrap::read_reply(stdout)).await {
+        Err(_) => return Negotiated::Unavailable("no reply to the upgrade request".into()),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            return Negotiated::ClosedBeforeReply;
+        }
+        Ok(Err(e)) => return Negotiated::Unavailable(format!("bad upgrade reply: {e}")),
+        Ok(Ok(r)) => r,
+    };
+    let params = match reply {
+        loom_kcp::UpgradeReply::Ok(p) => p,
+        loom_kcp::UpgradeReply::Refused(status) => {
+            let why = match status {
+                loom_kcp::Status::Disabled => "disabled on the server ([remote.kcp])".to_string(),
+                loom_kcp::Status::Busy => "the server has too many UDP sessions".to_string(),
+                other => format!("refused by the server ({other:?})"),
+            };
+            // The server now expects a ClientHello on this stream.
+            return not_offered(why, true);
+        }
+    };
+    let server_addrs: Vec<std::net::SocketAddr> = udp_targets
+        .iter()
+        .map(|ip| std::net::SocketAddr::from((*ip, params.udp_port)))
+        .collect();
+    match endpoint
+        .establish(&params, &server_addrs, opts.punch_timeout)
+        .await
+    {
+        Ok(stream) => {
+            if stdin.write_all(&[SELECT_KCP]).await.is_err() || stdin.flush().await.is_err() {
+                return Negotiated::Unavailable("ssh closed before Select".into());
+            }
+            Negotiated::Kcp(stream)
+        }
+        Err(e) => {
+            let _ = stdin.write_all(&[SELECT_STREAM]).await;
+            let _ = stdin.flush().await;
+            if forced {
+                Negotiated::Unavailable(format!("{e} (UDP to {server_ip} blocked?)"))
+            } else {
+                log::info!("UDP transport: {e}; staying on SSH");
+                crate::remote_kcp::remember_fallback(cache_key);
+                Negotiated::Stream {
+                    server_replied: true,
+                }
+            }
+        }
+    }
+}
+
+/// Run the protocol over an established KCP session and classify its end.
+async fn run_kcp_session(
+    stream: loom_kcp::KcpStream,
+    viewport: &codec::ClientHello,
+    msg_rx: crossbeam_channel::Receiver<ClientMessage>,
+    event_tx: crossbeam_channel::Sender<ServerEvent>,
+    wake_proxy: Option<EventLoopProxy<()>>,
+    flow_tx: Sender<ClientMessage>,
+    cancel: &tokio::sync::Notify,
+) -> DisconnectReason {
+    let mut done = stream.done;
+    let closer = stream.closer;
+    let (r, w) = tokio::io::split(stream.io);
+    let (proto, cancelled) = tokio::select! {
+        r = run_protocol_io(r, w, viewport, msg_rx, event_tx, wake_proxy, Some(flow_tx)) => (r, false),
+        _ = cancel.notified() => (Ok(()), true),
+    };
+    // Ask the driver to flush and send CLOSE (the pipe alone is not enough:
+    // the protocol writer task may still hold its half while blocked on the
+    // UI channel). Wait for it, bounded, so the server does not have to
+    // time the session out after this runtime ends.
+    if let Some(closer) = &closer {
+        closer.close();
+    }
+    let close = tokio::time::timeout(std::time::Duration::from_millis(2500), &mut done)
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    if let Some(reason) = close {
+        log::info!("UDP session ended: {reason:?}");
+    }
+    if cancelled {
+        return DisconnectReason::Cancelled;
+    }
+    kcp_disconnect_reason(proto, close)
+}
+
+/// A dead UDP path is a timeout (reconnect with a new session); otherwise
+/// the protocol loop's own classification stands.
+fn kcp_disconnect_reason(
+    proto: Result<(), DisconnectReason>,
+    close: Option<loom_kcp::CloseReason>,
+) -> DisconnectReason {
+    match (proto, close) {
+        (_, Some(loom_kcp::CloseReason::Dead)) => DisconnectReason::Timeout,
+        (Err(r), _) => r,
+        (Ok(()), _) => DisconnectReason::RemoteEof,
+    }
 }
 
 /// Fire-and-forget: probe a remote host for loom-server, query its sessions.
@@ -506,13 +788,13 @@ pub fn query_remote_sessions(
 
             let result = rt.block_on(async {
                 match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    REMOTE_PROBE_TIMEOUT,
                     probe_remote(&host, remote_port, ssh_port),
                 )
                 .await
                 {
                     Ok(r) => r,
-                    Err(_) => RemoteProbeResult::Error("connection timed out".into()),
+                    Err(_) => RemoteProbeResult::Error(probe_timeout_message()),
                 }
             });
 
@@ -525,6 +807,20 @@ pub fn query_remote_sessions(
             });
         })
         .ok();
+}
+
+/// Upper bound for one palette probe (ssh connect + auth + handshake +
+/// ListSessions). ssh alone needs several round trips; on a ~200 ms link
+/// with 10%+ loss a single lost handshake packet costs a 1-3 s TCP
+/// retransmit, so the old 5 s cap killed ssh mid-auth and the palette
+/// reported a healthy server as unreachable.
+const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn probe_timeout_message() -> String {
+    format!(
+        "connection timed out: no answer within {} s (slow or lossy link?)",
+        REMOTE_PROBE_TIMEOUT.as_secs()
+    )
 }
 
 pub fn probe_remote_sessions_blocking(host: &str, remote_port: u16, ssh_port: u16) -> Vec<String> {
@@ -541,18 +837,24 @@ pub fn probe_remote_sessions_blocking(host: &str, remote_port: u16, ssh_port: u1
 
     let result = rt.block_on(async {
         match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            REMOTE_PROBE_TIMEOUT,
             probe_remote(host, remote_port, ssh_port),
         )
         .await
         {
             Ok(r) => r,
-            Err(_) => RemoteProbeResult::Error("connection timed out".into()),
+            Err(_) => RemoteProbeResult::Error(probe_timeout_message()),
         }
     });
 
     match result {
-        RemoteProbeResult::Sessions(sessions) => sessions.into_iter().map(|s| s.name).collect(),
+        // Callers pick a session to attach to from this list: an ephemeral
+        // session (the one `loomtty run` uses) is attached only by name.
+        RemoteProbeResult::Sessions(sessions) => sessions
+            .into_iter()
+            .filter(|s| !s.is_ephemeral())
+            .map(|s| s.name)
+            .collect(),
         RemoteProbeResult::NoServer | RemoteProbeResult::Error(_) => Vec::new(),
     }
 }
@@ -577,7 +879,7 @@ async fn probe_remote(host: &str, remote_port: u16, ssh_port: u16) -> RemoteProb
         ssh_port,
         &[
             "-o",
-            "ConnectTimeout=4",
+            "ConnectTimeout=10",
             "-o",
             "StrictHostKeyChecking=accept-new",
         ],
@@ -602,7 +904,11 @@ async fn probe_remote(host: &str, remote_port: u16, ssh_port: u16) -> RemoteProb
         height: 600,
         cell_width: 10.0,
         cell_height: 20.0,
-        session_name: "__probe__".to_string(),
+        // `__control__` is the server's CLI-command sentinel: it passes the
+        // session-name gate (which rejects any other `__`-prefixed name),
+        // creates no session, and doesn't reset the idle-shutdown timer —
+        // exactly what a list-only probe wants. `loomtty ls` uses the same.
+        session_name: "__control__".to_string(),
     };
 
     // Wrap the whole handshake+ListSessions sequence so every early return
@@ -1074,25 +1380,330 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stderr_tail_is_bounded() {
-        let tail = StderrTail::default();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            // Feed more than the cap and verify only the trailing window is kept.
-            let mut huge = Vec::new();
-            for _ in 0..16 {
-                huge.extend_from_slice(&b"x".repeat(1024));
-            }
-            huge.extend_from_slice(b"FINAL");
-            let reader = std::io::Cursor::new(huge);
-            drain_stderr(tokio::io::BufReader::new(reader), tail.clone()).await;
+    // ── KCP transport negotiation ──────────────────────────────────
+
+    use crate::remote_kcp::RemoteTransportOptions;
+    use loom_config::schema::RemoteTransport;
+    use std::time::Duration;
+
+    fn opts(punch_ms: u64) -> RemoteTransportOptions {
+        RemoteTransportOptions {
+            transport: RemoteTransport::Auto,
+            udp_host: None,
+            punch_timeout: Duration::from_millis(punch_ms),
+        }
+    }
+
+    /// A fake server end of the ssh stream: reads the UpgradeRequest and
+    /// answers with `reply` (or closes the stream when `None`), then
+    /// returns the Select byte if one arrives.
+    fn fake_server(
+        reply: Option<loom_kcp::UpgradeReply>,
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Option<u8>>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let (client_w, mut server_r) = tokio::io::duplex(4096);
+        let (mut server_w, client_r) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let req = loom_kcp::bootstrap::read_request(&mut server_r)
+                .await
+                .ok()?;
+            assert!(matches!(req, loom_kcp::bootstrap::RequestRead::Request(_)));
+            let reply = reply?;
+            loom_kcp::bootstrap::write_reply(&mut server_w, &reply)
+                .await
+                .ok()?;
+            let mut sel = [0u8; 1];
+            server_r.read_exact(&mut sel).await.ok()?;
+            Some(sel[0])
         });
-        let snapshot = tail.snapshot();
-        assert!(snapshot.len() <= STDERR_TAIL_CAP);
-        assert!(snapshot.ends_with("FINAL"));
+        (client_w, client_r, task)
+    }
+
+    fn unanswered_params() -> loom_kcp::SessionParams {
+        // A port nothing listens on: punching can never succeed.
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        loom_kcp::SessionParams {
+            session_id: 77,
+            key: loom_kcp::SessionKey::from_bytes([5; 32]),
+            udp_port: port,
+            dup_delay_ms: 15,
+            dup_max_bytes: 300,
+            keepalive_ms: 1000,
+            dead_after_ms: 15000,
+        }
+    }
+
+    const LOCAL: [std::net::Ipv4Addr; 1] = [std::net::Ipv4Addr::LOCALHOST];
+
+    #[tokio::test]
+    async fn disabled_server_keeps_auto_on_the_stream_and_fails_forced_kcp() {
+        let disabled = loom_kcp::UpgradeReply::Refused(loom_kcp::Status::Disabled);
+        let (mut w, mut r, _t) = fake_server(Some(disabled.clone()));
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &LOCAL,
+            &opts(300),
+            RemoteTransport::Auto,
+            "t:1",
+        )
+        .await;
+        assert!(matches!(
+            n,
+            Negotiated::Stream {
+                server_replied: true
+            }
+        ));
+        let (mut w, mut r, _t) = fake_server(Some(disabled));
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &LOCAL,
+            &opts(300),
+            RemoteTransport::Kcp,
+            "t:2",
+        )
+        .await;
+        let Negotiated::Unavailable(why) = n else {
+            panic!("forced kcp must fail")
+        };
+        assert!(why.contains("disabled"), "{why}");
+        assert!(DisconnectReason::TransportUnavailable(why).is_permanent());
+    }
+
+    #[tokio::test]
+    async fn eof_before_reply_is_reported_as_legacy_server() {
+        let (mut w, mut r, _t) = fake_server(None);
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &LOCAL,
+            &opts(300),
+            RemoteTransport::Auto,
+            "t:3",
+        )
+        .await;
+        assert!(matches!(n, Negotiated::ClosedBeforeReply));
+    }
+
+    #[tokio::test]
+    async fn blocked_udp_falls_back_with_select_s_and_is_negative_cached() {
+        let key = "blocked-udp-test:7890";
+        let (mut w, mut r, server) =
+            fake_server(Some(loom_kcp::UpgradeReply::Ok(unanswered_params())));
+        let started = std::time::Instant::now();
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &LOCAL,
+            &opts(300),
+            RemoteTransport::Auto,
+            key,
+        )
+        .await;
+        assert!(matches!(
+            n,
+            Negotiated::Stream {
+                server_replied: true
+            }
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(server.await.unwrap(), Some(b'S'));
+        assert_eq!(
+            crate::remote_kcp::effective_transport(RemoteTransport::Auto, key),
+            RemoteTransport::Ssh,
+            "a host whose UDP is blocked is not retried for a while"
+        );
+        // Forced mode reports the failure instead.
+        let (mut w, mut r, _t) = fake_server(Some(loom_kcp::UpgradeReply::Ok(unanswered_params())));
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &LOCAL,
+            &opts(300),
+            RemoteTransport::Kcp,
+            "t:4",
+        )
+        .await;
+        assert!(matches!(n, Negotiated::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn no_ipv4_target_skips_the_upgrade() {
+        let (mut w, mut r, _t) = fake_server(None);
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &[],
+            &opts(300),
+            RemoteTransport::Auto,
+            "t:5",
+        )
+        .await;
+        assert!(matches!(
+            n,
+            Negotiated::Stream {
+                server_replied: false
+            }
+        ));
+        let n = negotiate_kcp(&mut w, &mut r, &[], &opts(300), RemoteTransport::Kcp, "t:6").await;
+        assert!(matches!(n, Negotiated::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn real_hub_upgrade_selects_kcp() {
+        let hub = loom_kcp::UdpHub::bind(loom_kcp::HubConfig {
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            ..Default::default()
+        })
+        .unwrap();
+        let (client_w, mut server_r) = tokio::io::duplex(4096);
+        let (mut server_w, client_r) = tokio::io::duplex(4096);
+        let server_hub = hub.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let loom_kcp::bootstrap::RequestRead::Request(req) =
+                loom_kcp::bootstrap::read_request(&mut server_r)
+                    .await
+                    .unwrap()
+            else {
+                panic!()
+            };
+            let pending = server_hub.create_session(&req.candidates).unwrap();
+            loom_kcp::bootstrap::write_reply(&mut server_w, &pending.reply())
+                .await
+                .unwrap();
+            let mut sel = [0u8; 1];
+            server_r.read_exact(&mut sel).await.unwrap();
+            (sel[0], pending.activate())
+        });
+        let (mut w, mut r) = (client_w, client_r);
+        let n = negotiate_kcp(
+            &mut w,
+            &mut r,
+            &LOCAL,
+            &opts(3000),
+            RemoteTransport::Kcp,
+            "t:7",
+        )
+        .await;
+        let Negotiated::Kcp(mut client) = n else {
+            panic!("expected the UDP path")
+        };
+        let (sel, mut srv) = server.await.unwrap();
+        assert_eq!(sel, b'K');
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client.io.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        srv.io.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[test]
+    fn dead_udp_session_reconnects_as_timeout() {
+        use loom_kcp::CloseReason;
+        assert!(matches!(
+            kcp_disconnect_reason(Err(DisconnectReason::RemoteEof), Some(CloseReason::Dead)),
+            DisconnectReason::Timeout
+        ));
+        assert!(matches!(
+            kcp_disconnect_reason(
+                Err(DisconnectReason::RemoteEof),
+                Some(CloseReason::PeerClosed)
+            ),
+            DisconnectReason::RemoteEof
+        ));
+        assert!(matches!(
+            kcp_disconnect_reason(Ok(()), None),
+            DisconnectReason::RemoteEof
+        ));
+        assert!(!DisconnectReason::Timeout.is_permanent());
+    }
+
+    /// Run `run_protocol_io` against a fake server that writes `frames`
+    /// Pong frames; returns every FlowAck value it received and the total
+    /// frame bytes written after the ServerHello.
+    async fn flow_acks_from_client(flow: bool, frames: u64) -> (Vec<u64>, u64) {
+        use tokio::io::AsyncWriteExt;
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (msg_tx, msg_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let client = tokio::spawn(async move {
+            let viewport = codec::ClientHello {
+                session_name: "flow".into(),
+                width: 800,
+                height: 600,
+                cell_width: 8.0,
+                cell_height: 16.0,
+            };
+            let flow_tx = flow.then_some(msg_tx);
+            run_protocol_io(cr, cw, &viewport, msg_rx, event_tx, None, flow_tx).await
+        });
+        let (sr, mut sw) = tokio::io::split(server_io);
+        let mut sr = tokio::io::BufReader::new(sr);
+        codec::read_client_hello(&mut sr).await.unwrap();
+        codec::write_server_hello(&mut sw).await.unwrap();
+        let mut total = 0u64;
+        for seq in 0..frames {
+            let f = codec::frame_server_msg(&ServerMessage::Pong {
+                seq,
+                client_time_us: seq,
+            })
+            .unwrap();
+            total += f.len() as u64;
+            sw.write_all(&f).await.unwrap();
+        }
+        sw.flush().await.unwrap();
+        let mut acks = Vec::new();
+        // Collect client frames for a while: the 50 ms ticker sends the
+        // final FlowAck well within this.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+        while let Ok(frame) = tokio::time::timeout_at(deadline, codec::read_frame(&mut sr)).await {
+            if let codec::Frame::ClientMsg(ClientMessage::FlowAck { received }) = frame.unwrap() {
+                acks.push(received);
+            }
+        }
+        assert_eq!(
+            event_rx.try_iter().count() as u64,
+            frames,
+            "every frame delivered"
+        );
+        drop((sr, sw));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), client).await;
+        (acks, total)
+    }
+
+    /// The client's FlowAck counts exactly the frame bytes after the
+    /// ServerHello, which is what the server's `written` counts: an
+    /// under-count would throttle the session forever, an over-count would
+    /// disable the window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flow_ack_counts_frame_bytes_after_the_server_hello() {
+        let (acks, total) = flow_acks_from_client(true, 3000).await;
+        assert!(
+            total > 2 * FLOW_ACK_BYTES,
+            "enough data for byte-triggered acks"
+        );
+        assert!(acks.len() >= 2, "acks: {acks:?}");
+        assert!(acks.windows(2).all(|w| w[0] < w[1]), "cumulative: {acks:?}");
+        assert!(acks.iter().all(|&a| a <= total), "never above written");
+        assert_eq!(*acks.last().unwrap(), total, "final ack covers every byte");
+    }
+
+    /// Without `flow_tx` (local server, or a remote one not known to
+    /// understand FlowAck) no FlowAck is ever sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_flow_ack_without_flow_tx() {
+        let (acks, _) = flow_acks_from_client(false, 3000).await;
+        assert!(acks.is_empty(), "acks: {acks:?}");
     }
 }

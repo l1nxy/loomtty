@@ -1,0 +1,19 @@
+[package]
+name = "loom-kcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encrypted KCP-over-UDP data path for loomtty remote attach"
+
+[dependencies]
+kcp = "0.6"
+# Pure-Rust AEAD; the in-place detached API needs no allocator features.
+chacha20poly1305 = { version = "0.10.1", default-features = false }
+getrandom = "0.4.2"
+tokio = { workspace = true }
+bytes = { workspace = true }
+log = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

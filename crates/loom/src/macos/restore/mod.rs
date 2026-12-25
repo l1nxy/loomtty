@@ -101,6 +101,12 @@ pub fn capture(
                 seen.insert(window.id());
                 Tab {
                     session: app.core.session_name.clone(),
+                    local_session: app
+                        .core
+                        .background_slots
+                        .get("local")
+                        .map(|slot| slot.session_name.clone())
+                        .or_else(|| app.core.local_session_hint.clone()),
                     remote: app.core.remote_config.as_ref().map(|remote| Remote {
                         host: remote.host.clone(),
                         port: remote.port,

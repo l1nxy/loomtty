@@ -260,9 +260,12 @@ impl PredictionEngine {
             return;
         }
         if self.mode == loom_config::config::PredictionMode::Never && !force_track {
-            if Self::ends_local_edit(data) {
-                self.clear_local_edit_state(pane_id);
-            }
+            // Never mode only tracks plain text (hidden) and Backspace. Any
+            // other key — arrows, Home/End, Tab completion, history recall,
+            // Enter, ^C — moves the shell's cursor or rewrites the line in
+            // ways the hidden track cannot follow, so the tracked cursor and
+            // edit anchor would be stale. End the edit run instead.
+            self.clear_local_edit_state(pane_id);
             return;
         }
         if grid.cols == 0 || grid.rows == 0 {
@@ -330,11 +333,15 @@ impl PredictionEngine {
         {
             overlay.local_edit_start = Some((crow, ccol));
         }
-        if force_visible
-            && Self::backspace_only(data)
-            && overlay.local_edit_start.is_none()
-            && Self::requires_local_edit_start(grid)
-        {
+        // A force-visible Backspace is shown regardless of mode and SRTT, so
+        // it must never erase text the user did not type in this edit run.
+        // Without an anchor there is no known boundary: on a fresh prompt,
+        // after Enter, history recall, Tab completion or an 8s expiry, the
+        // erase would walk into the prompt (and up into earlier rows). The
+        // shell drops such Backspaces without PTY output, so `echo_ack` never
+        // advances and nothing corrects the overlay until it expires. Send
+        // the key unpredicted and let the real echo draw it.
+        if force_visible && Self::backspace_only(data) && overlay.local_edit_start.is_none() {
             if overlay.is_empty() {
                 self.overlays.remove(&pane_id);
             }

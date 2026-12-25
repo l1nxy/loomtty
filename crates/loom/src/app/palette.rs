@@ -48,6 +48,7 @@ impl App {
                     self.send(ClientMessage::SwitchSession { session_name });
                 }
             }
+            PaletteEntryKind::ConnectLocal => self.request_local_session(),
             PaletteEntryKind::KillSession(name) => {
                 self.send(ClientMessage::KillSession { session_name: name });
             }

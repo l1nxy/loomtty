@@ -269,3 +269,24 @@ allowed_origins = []
 # the token (only `/ws` is authenticated), so put ONLY the public web
 # bundle here — never secrets.
 static_dir = ""
+
+# Peer mailboxes (`loomtty peer`). `host` is this machine's name in peer
+# addresses (`host:name`); other machines reach it under the same name
+# in their [[remote.hosts]]. Empty = mailboxes on this machine only
+# (sending to another machine is refused until it is set).
+[peer]
+host = ""
+
+# Commands started with `loomtty run`. `session` is where their panes
+# open when the caller names none: a temporary session that is never
+# saved and is skipped when a client picks a session to attach to.
+# `keep_days` is how long finished runs' logs and records are kept. Both
+# are read by the server. `pool` (read by `loomtty run`, `runs` and `peer`
+# on every call): reach remote hosts through this machine's server, which
+# keeps ssh connections open between commands.
+# Per-host `--tree` targets go in [remote.hosts.repos.<name>] on the
+# calling machine; see docs/reference/configuration.md.
+[run]
+session = "jobs"
+keep_days = 7
+pool = true

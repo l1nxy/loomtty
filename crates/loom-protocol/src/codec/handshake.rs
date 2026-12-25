@@ -7,9 +7,22 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 // ─── Version helpers ─────────────────────────────────────────────────
 
 /// Pack semver "major.minor.patch" into u32: major(8).minor(8).patch(16).
-const fn pack_version(major: u8, minor: u8, patch: u16) -> u32 {
+///
+/// Packed values order the same way as the versions they encode, so
+/// callers compare versions as plain integers.
+pub const fn pack_version(major: u8, minor: u8, patch: u16) -> u32 {
     (major as u32) << 24 | (minor as u32) << 16 | patch as u32
 }
+
+/// Oldest server package version that understands the `Peer*` messages.
+pub const MIN_PEER_VERSION: u32 = pack_version(0, 3, 0);
+
+/// Oldest server package version that understands the `Run*` messages.
+pub const MIN_RUN_VERSION: u32 = pack_version(0, 4, 0);
+
+/// 0.5.0: the oldest server package version that understands
+/// `RunWait`, pipe-mode runs and the relay messages.
+pub const VERSION_0_5_0: u32 = pack_version(0, 5, 0);
 
 pub(super) fn parse_pkg_version() -> u32 {
     let v = env!("CARGO_PKG_VERSION");
@@ -24,7 +37,8 @@ pub(super) fn parse_pkg_version() -> u32 {
     pack_version(major, minor, patch)
 }
 
-fn unpack_version(v: u32) -> String {
+/// Render a packed version as "major.minor.patch".
+pub fn unpack_version(v: u32) -> String {
     let major = (v >> 24) & 0xFF;
     let minor = (v >> 16) & 0xFF;
     let patch = v & 0xFFFF;
@@ -138,10 +152,22 @@ pub fn build_client_hello(hello: &ClientHello) -> io::Result<Vec<u8>> {
 pub async fn read_client_hello<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<(VersionCompat, ClientHello)> {
+    read_client_hello_version(reader)
+        .await
+        .map(|(compat, hello, _)| (compat, hello))
+}
+
+/// Like [`read_client_hello`], but also returns the client's packed
+/// package version (see [`pack_version`]), so the server can keep to what
+/// that client decodes.
+pub async fn read_client_hello_version<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<(VersionCompat, ClientHello, u32)> {
     let header = read_client_hello_header(reader).await?;
     let compat = check_version(header.peer_version)?;
     let rest = read_client_hello_body(reader, header.session_name_len).await?;
-    decode_client_hello_parts(header.session_name_len, &rest).map(|hello| (compat, hello))
+    decode_client_hello_parts(header.session_name_len, &rest)
+        .map(|hello| (compat, hello, header.peer_version))
 }
 
 async fn read_client_hello_header<R: AsyncRead + Unpin>(
@@ -212,8 +238,19 @@ pub async fn write_server_hello<W: AsyncWrite + Unpin>(writer: &mut W) -> io::Re
 }
 
 pub async fn read_server_hello<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<VersionCompat> {
+    read_server_hello_version(reader)
+        .await
+        .map(|(compat, _)| compat)
+}
+
+/// Like [`read_server_hello`], but also returns the server's packed
+/// package version (see [`pack_version`]) for numeric feature checks
+/// such as `version >= MIN_PEER_VERSION`.
+pub async fn read_server_hello_version<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<(VersionCompat, u32)> {
     let hello = read_server_hello_payload(reader).await?;
-    check_version(hello.peer_version)
+    check_version(hello.peer_version).map(|compat| (compat, hello.peer_version))
 }
 
 async fn read_server_hello_payload<R: AsyncRead + Unpin>(

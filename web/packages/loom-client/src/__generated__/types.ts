@@ -69,7 +69,20 @@ export type ClientMessage =
   | { tag: "CapturePane"; sessionName: string; paneId: bigint; opts: CapturePaneOpts }
   | { tag: "ListPrompts"; sessionName: string; paneId: bigint }
   | { tag: "JumpToPrompt"; sessionName: string; paneId: bigint; fromOffset: number; direction: number }
-  | { tag: "CreatePaneAt"; paneId: bigint; below: boolean; requestId: bigint };
+  | { tag: "CreatePaneAt"; paneId: bigint; below: boolean; requestId: bigint }
+  | { tag: "FlowAck"; received: bigint }
+  | { tag: "PeerSend"; to: string; from: string; subject: string; body: string; replyTo: (string | null) }
+  | { tag: "PeerRecv"; name: string; wait: boolean; timeoutMs: (bigint | null) }
+  | { tag: "PeerList" }
+  | { tag: "PeerLog"; name: (string | null); limit: number }
+  | { tag: "RunStart"; spec: RunSpec; wait: boolean }
+  | { tag: "RunQuery"; id: (string | null); limit: number }
+  | { tag: "RunLogRead"; id: string; range: RunLogRange }
+  | { tag: "RunStop"; id: string }
+  | { tag: "RunWait"; id: string }
+  | { tag: "RelayOpen"; host: string; port: number; sshPort: number }
+  | { tag: "RelayClose" }
+  | { tag: "RunPipeRead"; id: string; stream: RunStream; offset: bigint; maxBytes: number };
 
 export interface ColumnState {
   tiles: (TileState)[];
@@ -99,12 +112,121 @@ export interface PaneDetailInfo {
   tileIdx: bigint;
 }
 
+export type PeerDelivery =
+  | { tag: "Delivered" }
+  | { tag: "Queued"; unread: number; lastSeenMs: (bigint | null) };
+
+export interface PeerInfo {
+  name: string;
+  waiting: boolean;
+  unread: number;
+  lastSeenMs: (bigint | null);
+}
+
+export interface PeerLogEntry {
+  id: string;
+  thread: string;
+  from: string;
+  to: string;
+  subject: string;
+  sentMs: bigint;
+  deliveredMs: (bigint | null);
+  state: PeerMsgState;
+  path: string;
+}
+
+export interface PeerMessage {
+  id: string;
+  thread: string;
+  from: string;
+  to: string;
+  subject: string;
+  replyTo: (string | null);
+  sentMs: bigint;
+  deliveredMs: bigint;
+  path: string;
+  body: string;
+}
+
+export type PeerMsgState =
+  | { tag: "Queued" }
+  | { tag: "Delivered" }
+  | { tag: "Read" };
+
+export type PeerRecvReason =
+  | { tag: "Messages" }
+  | { tag: "Empty" }
+  | { tag: "Timeout" }
+  | { tag: "Preempted" };
+
 export interface PromptMarkInfo {
   promptLine: bigint;
   outputLine: (bigint | null);
   doneLine: (bigint | null);
   exitCode: (number | null);
   durationMs: (bigint | null);
+}
+
+export type RunEnd =
+  | { tag: "Exited" }
+  | { tag: "TimedOut" }
+  | { tag: "Stopped" }
+  | { tag: "PaneClosed" }
+  | { tag: "StartFailed" }
+  | { tag: "TreeFailed" }
+  | { tag: "ServerRestarted" };
+
+export interface RunInfo {
+  id: string;
+  state: RunState;
+  reason: (RunEnd | null);
+  exitCode: (number | null);
+  command: string;
+  cwd: string;
+  session: string;
+  startedMs: bigint;
+  durationMs: (bigint | null);
+  outputBytes: bigint;
+  outputLines: bigint;
+  truncated: boolean;
+  message: string;
+  streams: (RunStreams | null);
+}
+
+export type RunLogRange =
+  | { tag: "Bytes"; offset: bigint; maxBytes: number }
+  | { tag: "Tail"; lines: number; maxBytes: number };
+
+export interface RunSpec {
+  argv: (string)[];
+  cwd: (string | null);
+  env: ([string, string])[];
+  session: string;
+  timeoutMs: (bigint | null);
+  tree: (RunTree | null);
+  pipe: (boolean | null);
+}
+
+export type RunState =
+  | { tag: "Preparing" }
+  | { tag: "Running" }
+  | { tag: "Draining" }
+  | { tag: "Finishing" }
+  | { tag: "Finished" };
+
+export type RunStream =
+  | { tag: "Stdout" }
+  | { tag: "Stderr" };
+
+export interface RunStreams {
+  stdoutBytes: bigint;
+  stderrBytes: bigint;
+}
+
+export interface RunTree {
+  repo: string;
+  dir: string;
+  commit: string;
 }
 
 export type ServerMessage =
@@ -136,7 +258,18 @@ export type ServerMessage =
   | { tag: "PaneCapture"; sessionName: string; paneId: bigint; text: string; truncated: boolean }
   | { tag: "PromptListReply"; sessionName: string; paneId: bigint; marks: (PromptMarkInfo)[] }
   | { tag: "SetScrollOffset"; paneId: bigint; offset: number }
-  | { tag: "PaneCreationResult"; requestId: bigint; paneId: (bigint | null); error: (string | null) };
+  | { tag: "PaneCreationResult"; requestId: bigint; paneId: (bigint | null); error: (string | null) }
+  | { tag: "PeerSendResult"; id: string; thread: string; status: PeerDelivery }
+  | { tag: "PeerMessages"; messages: (PeerMessage)[]; remaining: number; reason: PeerRecvReason }
+  | { tag: "PeerListReply"; host: string; peers: (PeerInfo)[] }
+  | { tag: "PeerLogReply"; entries: (PeerLogEntry)[] }
+  | { tag: "RunStarted"; id: string }
+  | { tag: "RunFinished"; info: RunInfo; changedFiles: (string)[] }
+  | { tag: "RunList"; runs: (RunInfo)[] }
+  | { tag: "RunLogChunk"; id: string; offset: bigint; nextOffset: bigint; data: string; eof: boolean; running: boolean }
+  | { tag: "RunStopReply"; id: string; stopped: boolean }
+  | { tag: "RelayReady"; version: number }
+  | { tag: "RunPipeChunk"; id: string; stream: RunStream; offset: bigint; data: Uint8Array; eof: boolean };
 
 export interface SessionDetailInfo {
   name: string;
@@ -152,6 +285,7 @@ export interface SessionInfo {
   running: boolean;
   paneCount: bigint;
   clientCount: bigint;
+  ephemeral: (boolean | null);
 }
 
 export interface TemplateInfo {

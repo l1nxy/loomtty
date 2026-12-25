@@ -99,7 +99,24 @@ pub async fn encode_client_msg<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let payload =
         rmp_serde::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    check_control_len(&payload)?;
     write_frame(writer, TAG_CLIENT_MSG, &payload).await
+}
+
+/// Refuse to send a control frame the receiver would reject (and drop
+/// the connection over).
+fn check_control_len(payload: &[u8]) -> io::Result<()> {
+    if payload.len() <= MAX_CONTROL_FRAME_LEN as usize {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "control message too large: {} bytes, limit {MAX_CONTROL_FRAME_LEN}",
+                payload.len()
+            ),
+        ))
+    }
 }
 
 // ─── Encode / decode ServerMessage (msgpack) ────────────────────────
@@ -110,19 +127,43 @@ pub async fn encode_server_msg<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let payload =
         rmp_serde::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    check_control_len(&payload)?;
     write_frame(writer, TAG_SERVER_MSG, &payload).await
 }
 
+/// [`check_control_len`] for the infallible framing helpers: logs and
+/// returns `false` for an oversized payload.
+fn control_payload_fits(payload: &[u8]) -> bool {
+    match check_control_len(payload) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("dropping server message: {e}");
+            false
+        }
+    }
+}
+
+/// Frame a control message. Returns `None` when it cannot be encoded or
+/// its payload exceeds [`MAX_CONTROL_FRAME_LEN`].
 pub fn frame_server_msg(msg: &ServerMessage) -> Option<Vec<u8>> {
     let payload = rmp_serde::to_vec(msg).ok()?;
+    if !control_payload_fits(&payload) {
+        return None;
+    }
     build_frame(TAG_SERVER_MSG, &payload).ok()
 }
 
+/// Frame a control message into `buf`. Returns `false` (leaving `buf`
+/// untouched) when it cannot be encoded or its payload exceeds
+/// [`MAX_CONTROL_FRAME_LEN`].
 pub fn frame_server_msg_into(buf: &mut Vec<u8>, msg: &ServerMessage) -> bool {
     let payload = match rmp_serde::to_vec(msg) {
         Ok(p) => p,
         Err(_) => return false,
     };
+    if !control_payload_fits(&payload) {
+        return false;
+    }
     let payload_len = match frame_len_u32(&payload) {
         Ok(len) => len,
         Err(_) => return false,
@@ -177,6 +218,56 @@ pub async fn read_frame_reuse<R: AsyncRead + Unpin>(
     // Take the buffer, replacing with an empty Vec (no alloc).
     let payload = std::mem::take(buf);
     decode_frame(tag, payload)
+}
+
+/// Read one frame without decoding it: the header and payload exactly as
+/// they came, for relaying. The same per-tag size limits as
+/// [`read_frame`] apply.
+pub async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let (tag, len) = read_frame_header(reader).await?;
+    let mut frame = Vec::with_capacity(5 + len as usize);
+    frame.push(tag);
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.resize(5 + len as usize, 0);
+    reader.read_exact(&mut frame[5..]).await?;
+    Ok(frame)
+}
+
+/// The variant name of an encoded `ClientMessage` / `ServerMessage`
+/// payload, without decoding the rest. rmp-serde writes a unit variant as
+/// its name (a string) and any other variant as a one-entry map keyed by
+/// its name.
+pub fn variant_name(payload: &[u8]) -> Option<&str> {
+    let (&marker, rest) = payload.split_first()?;
+    let rest = match marker {
+        // fixmap with one entry
+        0x81 => rest,
+        // map16 / map32 with one entry
+        0xde if rest.get(..2)? == [0, 1] => &rest[2..],
+        0xdf if rest.get(..4)? == [0, 0, 0, 1] => &rest[4..],
+        _ => payload,
+    };
+    msgpack_str(rest)
+}
+
+/// A MessagePack string (fixstr / str8 / str16 / str32) at the start of
+/// `bytes`.
+fn msgpack_str(bytes: &[u8]) -> Option<&str> {
+    let (&marker, rest) = bytes.split_first()?;
+    let (len, rest) = match marker {
+        0xa0..=0xbf => (usize::from(marker & 0x1f), rest),
+        0xd9 => (usize::from(*rest.first()?), &rest[1..]),
+        0xda => {
+            let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?);
+            (usize::from(len), &rest[2..])
+        }
+        0xdb => {
+            let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+            (usize::try_from(len).ok()?, &rest[4..])
+        }
+        _ => return None,
+    };
+    std::str::from_utf8(rest.get(..len)?).ok()
 }
 
 async fn read_frame_payload<R: AsyncRead + Unpin>(reader: &mut R, len: u32) -> io::Result<Vec<u8>> {

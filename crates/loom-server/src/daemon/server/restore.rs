@@ -9,9 +9,17 @@ use super::Server;
 
 impl Server {
     /// Get or create a session by name, restoring from saved state if available.
+    ///
+    /// The `[run] session` name is always created ephemeral, also when a
+    /// client opens it before any run did: an ordinary session of that
+    /// name would take every later run (saved, picked automatically and
+    /// keeping a headless server alive).
     pub(crate) fn get_or_create_session(&mut self, session_name: &str) -> &mut Session {
         if !self.sessions.contains_key(session_name) {
-            self.had_session = true;
+            let ephemeral = session_name == self.runs.default_session;
+            if !ephemeral {
+                self.had_session = true;
+            }
             let mut session = Session::new(
                 session_name,
                 &self.default_shell,
@@ -21,8 +29,9 @@ impl Server {
             session.column_sizing = self.column_sizing;
             session.pane_inset = self.pane_inset;
             session.pty_notify = self.pty_notify.clone();
+            session.ephemeral = ephemeral;
 
-            if let Some(saved) = Self::load_saved_session(session_name) {
+            if !ephemeral && let Some(saved) = Self::load_saved_session(session_name) {
                 self.apply_restored_session(&mut session, &saved);
             }
 

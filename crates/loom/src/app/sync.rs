@@ -588,7 +588,18 @@ impl App {
                     | ServerEvent::Control(ServerMessage::CommandResult { .. })
                     | ServerEvent::Control(ServerMessage::LayoutReply { .. })
                     | ServerEvent::Control(ServerMessage::PaneCapture { .. })
-                    | ServerEvent::Control(ServerMessage::PromptListReply { .. }) => {
+                    | ServerEvent::Control(ServerMessage::PromptListReply { .. })
+                    | ServerEvent::Control(ServerMessage::PeerSendResult { .. })
+                    | ServerEvent::Control(ServerMessage::PeerMessages { .. })
+                    | ServerEvent::Control(ServerMessage::PeerListReply { .. })
+                    | ServerEvent::Control(ServerMessage::PeerLogReply { .. })
+                    | ServerEvent::Control(ServerMessage::RunStarted { .. })
+                    | ServerEvent::Control(ServerMessage::RunFinished { .. })
+                    | ServerEvent::Control(ServerMessage::RunList { .. })
+                    | ServerEvent::Control(ServerMessage::RunLogChunk { .. })
+                    | ServerEvent::Control(ServerMessage::RunStopReply { .. })
+                    | ServerEvent::Control(ServerMessage::RelayReady { .. })
+                    | ServerEvent::Control(ServerMessage::RunPipeChunk { .. }) => {
                         // Control-channel-only replies (sent to `__control__`
                         // clients in response to `loomtty msg …`). The GUI
                         // client should never receive these; if it does
@@ -1267,6 +1278,51 @@ mod tests {
         (slot, event_tx, cmd_rx)
     }
 
+    #[test]
+    fn restored_remote_can_attach_local_and_switch_back_without_losing_either_channel() {
+        let mut app = make_app();
+        app.core
+            .set_connection_target(Some(super::super::RemoteConnectionConfig {
+                host: "dev".into(),
+                port: 7890,
+                ssh_port: 22,
+            }));
+        app.core.session_name = "work".into();
+        let (remote_tx, _remote_commands) = crossbeam_channel::unbounded();
+        let (_remote_events, remote_rx) = crossbeam_channel::unbounded();
+        app.core.server_tx = Some(remote_tx.clone());
+        app.core.server_rx = Some(remote_rx);
+        app.core.connected = true;
+        let (local_tx, local_commands) = crossbeam_channel::unbounded();
+        let (_local_events, local_rx) = crossbeam_channel::unbounded();
+
+        // Identical session names on different servers must still switch channels.
+        app.activate_new_local("work".into(), local_tx, local_rx);
+        assert_eq!(app.core.active_slot_id, "local");
+        assert!(app.core.remote_config.is_none());
+        assert!(app.core.background_slots["remote:dev:7890"].connected);
+        assert!(
+            !app.core
+                .server_tx
+                .as_ref()
+                .unwrap()
+                .same_channel(&remote_tx)
+        );
+        app.switch_to_slot("remote:dev:7890");
+        assert_eq!(app.core.remote_config.as_ref().unwrap().host, "dev");
+        assert!(
+            app.core
+                .server_tx
+                .as_ref()
+                .unwrap()
+                .same_channel(&remote_tx)
+        );
+        app.switch_to_slot("local");
+        assert_eq!(app.core.active_slot_id, "local");
+        assert_eq!(app.core.background_slots.len(), 1);
+        assert!(!local_commands.is_empty());
+    }
+
     // -----------------------------------------------------------------------
     // cycle_session 测试
     // -----------------------------------------------------------------------
@@ -1288,12 +1344,14 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "beta".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
         ];
         let (local_slot, _ev, _local_cmd_rx) =
@@ -1316,12 +1374,14 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "alpha".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
         ];
 
@@ -1346,18 +1406,21 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "beta".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
             SessionInfo {
                 name: "gamma".into(),
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             },
         ];
         let (local_slot, _ev, local_cmd_rx) =
@@ -1678,6 +1741,7 @@ mod tests {
                     running: true,
                     pane_count: 1,
                     client_count: 1,
+                    ephemeral: None,
                 }],
             }))
             .unwrap();
@@ -1813,6 +1877,7 @@ mod tests {
                 running: true,
                 pane_count: 1,
                 client_count: 1,
+                ephemeral: None,
             }],
         );
 
@@ -1824,6 +1889,7 @@ mod tests {
                     running: true,
                     pane_count: 2,
                     client_count: 1,
+                    ephemeral: None,
                 }],
             }))
             .unwrap();

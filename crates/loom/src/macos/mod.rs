@@ -275,7 +275,7 @@ impl MacApplication {
         let mut app = App::new(config, name.clone());
         app.native_window_chrome = true;
         app.event_loop_proxy = Some(self.proxy.clone());
-        app.core.remote_config = remote;
+        app.core.set_connection_target(remote);
         app.core.recent_hosts = crate::recent_hosts::load();
         app.resumed(event_loop);
         let window = app.window.clone();
@@ -735,11 +735,13 @@ impl MacApplication {
                 app.native_window_chrome = true;
                 app.native_initially_hidden = true;
                 app.event_loop_proxy = Some(self.proxy.clone());
-                app.core.remote_config = tab.remote.map(|remote| RemoteConnectionConfig {
-                    host: remote.host,
-                    port: remote.port,
-                    ssh_port: remote.ssh_port,
-                });
+                app.core.local_session_hint = tab.local_session;
+                app.core
+                    .set_connection_target(tab.remote.map(|remote| RemoteConnectionConfig {
+                        host: remote.host,
+                        port: remote.port,
+                        ssh_port: remote.ssh_port,
+                    }));
                 app.core.recent_hosts = crate::recent_hosts::load();
                 app.resumed(event_loop);
                 if let Some(window) = &app.window

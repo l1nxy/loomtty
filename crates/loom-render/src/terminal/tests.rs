@@ -113,7 +113,13 @@ fn assert_screen_instances_match(view: &mut TerminalView) {
 }
 
 fn test_config() -> LoomConfig {
-    LoomConfig::default()
+    let mut config = LoomConfig::default();
+    // The generic monospace fallback can select a fixed-size bitmap font on
+    // Linux. These geometry tests require a face scalable to the test size.
+    if cfg!(target_os = "linux") {
+        config.font.family = "DejaVu Sans Mono".into();
+    }
+    config
 }
 
 fn test_shaper(config: &LoomConfig) -> TextShaper {

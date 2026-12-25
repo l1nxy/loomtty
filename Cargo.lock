@@ -25,6 +25,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aead"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+dependencies = [
+ "crypto-common",
+ "generic-array",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -720,6 +730,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "chacha20"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
+dependencies = [
+ "cfg-if",
+ "cipher",
+ "cpufeatures",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+dependencies = [
+ "aead",
+ "chacha20",
+ "cipher",
+ "poly1305",
+ "zeroize",
+]
+
+[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -744,6 +778,17 @@ checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
 dependencies = [
  "ciborium-io",
  "half",
+]
+
+[[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common",
+ "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -2262,6 +2307,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
 name = "ioctl-rs"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2404,6 +2458,17 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kcp"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9be8f8058681ab8b7e4959a1ee88a4446f43b7c787f174d9d1b32ba493737a59"
+dependencies = [
+ "bytes",
+ "log",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2581,7 +2646,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "loom-anim"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "log",
 ]
@@ -2603,12 +2668,13 @@ dependencies = [
 
 [[package]]
 name = "loom-config"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "dirs",
  "garde",
  "log",
+ "loom-session",
  "serde",
  "toml 0.8.2",
  "toml_edit 0.22.27",
@@ -2616,7 +2682,7 @@ dependencies = [
 
 [[package]]
 name = "loom-gpu"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "blade-graphics",
@@ -2638,14 +2704,14 @@ dependencies = [
 
 [[package]]
 name = "loom-input"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "loom-integration-tests"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "loom-app",
  "loom-config",
@@ -2657,15 +2723,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-kcp"
+version = "0.5.1"
+dependencies = [
+ "bytes",
+ "chacha20poly1305",
+ "getrandom 0.4.2",
+ "kcp",
+ "log",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "loom-layout"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "loom-motion"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "log",
  "loom-anim",
@@ -2673,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "loom-plugin"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2683,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "loom-procinfo"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "libc",
  "log",
@@ -2692,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "loom-protocol"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -2713,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "loom-render"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2742,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "loom-session"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "log",
@@ -2752,8 +2831,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-ssh"
+version = "0.5.1"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "loom-term"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2768,12 +2854,13 @@ dependencies = [
  "percent-encoding",
  "portable-pty",
  "twox-hash",
+ "windows-sys 0.59.0",
  "winnow 0.7.15",
 ]
 
 [[package]]
 name = "loom-ui"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "criterion",
  "log",
@@ -2787,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "loomtty"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2806,11 +2893,13 @@ dependencies = [
  "loom-config",
  "loom-gpu",
  "loom-input",
+ "loom-kcp",
  "loom-layout",
  "loom-motion",
  "loom-protocol",
  "loom-render",
  "loom-session",
+ "loom-ssh",
  "loom-ui",
  "muda",
  "notify",
@@ -2831,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "loomtty-server"
-version = "0.2.1"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2846,10 +2935,12 @@ dependencies = [
  "libc",
  "log",
  "loom-config",
+ "loom-kcp",
  "loom-layout",
  "loom-procinfo",
  "loom-protocol",
  "loom-session",
+ "loom-ssh",
  "loom-term",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
@@ -2857,6 +2948,7 @@ dependencies = [
  "percent-encoding",
  "rmp-serde",
  "rstest",
+ "serde_json",
  "subtle",
  "tempfile",
  "tokio",
@@ -3643,6 +3735,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "opaque-debug"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3879,6 +3977,17 @@ dependencies = [
  "pin-project-lite",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "poly1305"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+dependencies = [
+ "cpufeatures",
+ "opaque-debug",
+ "universal-hash",
 ]
 
 [[package]]
@@ -5395,6 +5504,16 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "universal-hash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+dependencies = [
+ "crypto-common",
+ "subtle",
+]
 
 [[package]]
 name = "utf8parse"

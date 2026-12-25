@@ -11,3 +11,4 @@ dirs = { workspace = true }
 log = { workspace = true }
 anyhow = { workspace = true }
 garde = { version = "0.22.1", features = ["derive"] }
+loom-session = { workspace = true }

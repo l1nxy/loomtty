@@ -54,7 +54,12 @@ pub(crate) async fn run_tick_loop(
             force_scrollback_replace: bool,
         },
         /// Pre-encoded delta frame (cells streamed directly into frame buffer).
-        DeltaEncoded(Vec<u8>),
+        DeltaEncoded {
+            buf: Vec<u8>,
+            pane_id: u64,
+            /// Damage the frame covers, re-merged if it cannot be sent.
+            regions: Vec<(u16, u16, u16)>,
+        },
     }
 
     struct PendingSend {
@@ -88,9 +93,16 @@ pub(crate) async fn run_tick_loop(
 
         pending_sends.clear();
         let mut should_shutdown = false;
+        let poll_runs;
 
         {
             let mut s = tick_state.lock().await;
+
+            // `loomtty run` panes first: their output goes to the run logs,
+            // and a finished one is removed before the sessions below are
+            // checked for being empty.
+            s.tick_runs();
+            poll_runs = s.runs.needs_polling();
 
             // Iterate all sessions
             session_names.clear();
@@ -118,7 +130,7 @@ pub(crate) async fn run_tick_loop(
                         let frame = Bytes::from(frame);
                         for client in s.clients.values() {
                             if client.session_name == *session_name {
-                                let _ = client.tx.try_send(frame.clone());
+                                let _ = client.try_send_frame(frame.clone());
                             }
                         }
                     }
@@ -148,9 +160,9 @@ pub(crate) async fn run_tick_loop(
                     for client in s.clients.values() {
                         if client.session_name == *session_name {
                             for frame in &broadcast_frames {
-                                if let Err(e) = client.tx.try_send(frame.clone()) {
+                                if client.try_send_frame(frame.clone()).is_err() {
                                     log::warn!(
-                                        "failed to send close frame to client {}: {e}",
+                                        "failed to send close frame to client {}",
                                         client.id
                                     );
                                 }
@@ -168,7 +180,7 @@ pub(crate) async fn run_tick_loop(
                             })
                             && let Some(c) = s.clients.get(&client_id)
                         {
-                            let _ = c.tx.try_send(Bytes::from(f));
+                            let _ = c.try_send_frame(Bytes::from(f));
                         }
                     }
                 }
@@ -176,7 +188,7 @@ pub(crate) async fn run_tick_loop(
                 session.autosave_if_due(Instant::now());
 
                 // Agent detection on slower timer (default 30s)
-                if s.session_config.restore_agents {
+                if s.session_config.restore_agents && !session.ephemeral {
                     let now = Instant::now();
                     if session.agent_detection_due(now, s.session_config.agent_save_interval_secs) {
                         let changed = session.detect_agents();
@@ -195,8 +207,11 @@ pub(crate) async fn run_tick_loop(
                     // logged (not just swallowed) so that class of failure
                     // is diagnosable instead of surfacing only as a client
                     // that mysteriously refuses to reattach.
-                    if let Err(e) =
-                        loom_session::restore::delete_session(session_name, &transport::state_dir())
+                    if !session.ephemeral
+                        && let Err(e) = loom_session::restore::delete_session(
+                            session_name,
+                            &transport::state_dir(),
+                        )
                     {
                         log::warn!(
                             "session '{}': failed to delete saved-session file: {e}",
@@ -218,10 +233,11 @@ pub(crate) async fn run_tick_loop(
                     // clients stay attached and land on a live session. If
                     // not, this was the last session on the server — keep the
                     // old "shut down the client" behavior.
-                    let has_fallback = s
-                        .sessions
-                        .keys()
-                        .any(|n| n.as_str() != session_name.as_str() && !n.starts_with("__"));
+                    let has_fallback = s.sessions.iter().any(|(n, sess)| {
+                        n.as_str() != session_name.as_str()
+                            && !n.starts_with("__")
+                            && !sess.ephemeral
+                    });
 
                     if has_fallback {
                         let mut responses = Vec::new();
@@ -243,12 +259,12 @@ pub(crate) async fn run_tick_loop(
                             let frame = Bytes::from(frame);
                             for &cid in &session_clients {
                                 if let Some(client) = s.clients.get(&cid) {
-                                    let _ = client.tx.try_send(frame.clone());
+                                    let _ = client.try_send_frame(frame.clone());
                                 }
                             }
                         }
                         for cid in session_clients {
-                            s.clients.remove(&cid);
+                            s.remove_client(cid);
                         }
                     }
 
@@ -259,8 +275,11 @@ pub(crate) async fn run_tick_loop(
                         // even if this is the last PTY chunk in the burst.
                         // DEC 2026 holds updates until the app ends its batch;
                         // do not poll indefinitely on intentionally held data.
+                        // Congested clients are woken by their writer when
+                        // they drain, so they never need the frame timer.
                         frame_pending |= s.clients.values().any(|client| {
                             client.session_name == *session_name
+                                && !client.is_congested()
                                 && client.damage.iter().any(|(pane_id, damage)| {
                                     !damage.is_empty()
                                         && session
@@ -279,6 +298,26 @@ pub(crate) async fn run_tick_loop(
                     for (&cid, client) in s.clients.iter_mut() {
                         if client.session_name != *session_name {
                             continue;
+                        }
+                        // Coalesce, don't queue: while the client's
+                        // transport is backed up its damage stays in the
+                        // accumulators (which merge ranges / full marks).
+                        // The writer wakes this loop once it drains, and
+                        // one frame then carries the latest state.
+                        if client.is_congested()
+                            && client.damage.values().any(|acc| !acc.is_empty())
+                        {
+                            client.want_resume();
+                            // Re-check after publishing the flag: if the
+                            // writer drained in between it saw no flag, so
+                            // this tick must send instead of waiting.
+                            if client.is_congested() {
+                                continue;
+                            }
+                            client
+                                .flow
+                                .resume_wanted
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         for (&pane_id, acc) in client.damage.iter_mut() {
                             if !acc.is_empty() {
@@ -456,7 +495,11 @@ pub(crate) async fn run_tick_loop(
                                         pending_sends.push(PendingSend {
                                             client_id: cid,
                                             session_name: session_name.clone(),
-                                            snapshot: Snapshot::DeltaEncoded(buf),
+                                            snapshot: Snapshot::DeltaEncoded {
+                                                buf,
+                                                pane_id,
+                                                regions,
+                                            },
                                         });
                                     } else if frame_pool.len() < FRAME_POOL_CAP {
                                         frame_pool.push(buf);
@@ -511,7 +554,11 @@ pub(crate) async fn run_tick_loop(
                                     pending_sends.push(PendingSend {
                                         client_id: cid,
                                         session_name: session_name.clone(),
-                                        snapshot: Snapshot::DeltaEncoded(buf),
+                                        snapshot: Snapshot::DeltaEncoded {
+                                            buf,
+                                            pane_id,
+                                            regions,
+                                        },
                                     });
                                 } else if frame_pool.len() < FRAME_POOL_CAP {
                                     frame_pool.push(buf);
@@ -529,8 +576,31 @@ pub(crate) async fn run_tick_loop(
                 }
             }
 
-            // Idle shutdown: start a deadline when all sessions/clients are gone.
-            if s.had_session && s.sessions.is_empty() && s.clients.is_empty() {
+            // Reap clients whose writer has made no progress for
+            // STALL_TIMEOUT while data was queued (dead transport). Slow
+            // but alive clients keep making progress and are coalesced.
+            let now = Instant::now();
+            let stalled: Vec<u64> = s
+                .clients
+                .iter_mut()
+                .filter_map(|(&id, c)| c.check_stalled(now).then_some(id))
+                .collect();
+            for id in stalled {
+                log::warn!(
+                    "disconnecting client {id}: no write progress for {}s",
+                    super::client::STALL_TIMEOUT.as_secs()
+                );
+                s.remove_client(id);
+            }
+
+            // Idle shutdown: start a deadline when all sessions/clients are
+            // gone. An active run counts as activity: it has no pane while
+            // it prepares its tree or compares it afterwards.
+            if s.had_session
+                && s.sessions.is_empty()
+                && s.clients.is_empty()
+                && !s.runs.has_active()
+            {
                 if s.idle_deadline.is_none() {
                     log::info!(
                         "all sessions ended and no clients, idle shutdown in {}s",
@@ -577,6 +647,8 @@ pub(crate) async fn run_tick_loop(
                 buf: Vec<u8>,
                 history_update: Option<(u64, usize)>,
                 force_scrollback_replace: bool,
+                /// CellDelta damage (pane, regions), re-merged on failure.
+                delta: Option<DeltaDamage>,
             }
             let mut encoded: Vec<EncodedFrame> = Vec::new();
 
@@ -601,12 +673,17 @@ pub(crate) async fn run_tick_loop(
                                 buf,
                                 history_update: Some((pane_id, current_history)),
                                 force_scrollback_replace,
+                                delta: None,
                             });
                         } else if frame_pool.len() < FRAME_POOL_CAP {
                             frame_pool.push(buf);
                         }
                     }
-                    Snapshot::DeltaEncoded(buf) => {
+                    Snapshot::DeltaEncoded {
+                        buf,
+                        pane_id,
+                        regions,
+                    } => {
                         // Already encoded in Phase 1 — no work to do
                         encoded.push(EncodedFrame {
                             client_id,
@@ -614,6 +691,7 @@ pub(crate) async fn run_tick_loop(
                             buf,
                             history_update: None,
                             force_scrollback_replace: false,
+                            delta: Some((pane_id, regions)),
                         });
                     }
                 }
@@ -621,13 +699,13 @@ pub(crate) async fn run_tick_loop(
 
             // Re-lock to validate affinity and send
             let mut s = tick_state.lock().await;
-            let mut to_disconnect = Vec::new();
             for EncodedFrame {
                 client_id,
                 session_name,
                 buf,
                 history_update,
                 force_scrollback_replace,
+                delta,
             } in encoded.drain(..)
             {
                 if let Some(client) = s.clients.get_mut(&client_id) {
@@ -643,39 +721,30 @@ pub(crate) async fn run_tick_loop(
                         }
                         continue;
                     }
-                    match client.tx.try_send(Bytes::from(buf)) {
+                    match client.try_send_frame(Bytes::from(buf)) {
                         Ok(()) => {
                             client.send_failures = 0;
                             if let Some((pid, hist)) = history_update {
                                 client.history_sent.insert(pid, hist);
                             }
                         }
-                        Err(e) => {
-                            client.send_failures += 1;
-                            if client.send_failures >= 100 {
-                                log::warn!(
-                                    "disconnecting slow client {client_id}: {} consecutive failures",
-                                    client.send_failures
-                                );
-                                to_disconnect.push(client_id);
-                            } else {
-                                log::debug!(
-                                    "send to client {client_id} failed (#{})",
-                                    client.send_failures
-                                );
-                            }
-                            // On failure for FullPaneSync, re-mark full so it retries next tick
-                            if let Some((pid, _)) = history_update {
-                                let damage = client.damage.entry(pid).or_default();
-                                if force_scrollback_replace {
-                                    damage.mark_full_with_scrollback_replace();
-                                } else {
-                                    damage.mark_full();
-                                }
-                                frame_pending = true;
-                            }
-                            // Bytes consumed the Vec; cannot recover for pool
-                            drop(e);
+                        Err(_) => {
+                            // A full channel is congestion, not death: the
+                            // frame's damage goes back into the accumulator
+                            // and is resent (coalesced) once the writer
+                            // drains. Only a stalled writer disconnects.
+                            client.send_failures = client.send_failures.saturating_add(1);
+                            log::debug!(
+                                "send to client {client_id} deferred (#{})",
+                                client.send_failures
+                            );
+                            requeue_unsent_damage(
+                                client,
+                                history_update.map(|(pid, _)| pid),
+                                force_scrollback_replace,
+                                delta,
+                            );
+                            frame_pending = true;
                         }
                     }
                 } else {
@@ -684,9 +753,6 @@ pub(crate) async fn run_tick_loop(
                         frame_pool.push(buf);
                     }
                 }
-            }
-            for cid in to_disconnect {
-                s.clients.remove(&cid);
             }
         }
 
@@ -699,11 +765,47 @@ pub(crate) async fn run_tick_loop(
         if frame_pending || cursor_held_pending {
             retry_at = Some(next_frame);
         }
+        // A run's child can exit without printing anything, which wakes
+        // nothing: poll while a run has a pane. Never later than a pending
+        // frame; no timer at all when no run is active.
+        if poll_runs {
+            let poll_at = Instant::now() + super::server::RUN_POLL_INTERVAL;
+            retry_at = Some(retry_at.map_or(poll_at, |t: Instant| t.min(poll_at)));
+        }
         if had_pty_data {
             tokio::task::yield_now().await;
             input_notify.notify_one();
         }
     }
+}
+
+/// A CellDelta's pane and damaged regions `(line, left, right)`.
+type DeltaDamage = (u64, Vec<(u16, u16, u16)>);
+
+/// Put the damage of a frame that could not be enqueued back into the
+/// client's accumulator so nothing is lost: a full sync is re-marked full,
+/// a CellDelta's regions are re-merged (with the cursor marked dirty).
+/// The client is flagged so its writer wakes the tick once it drains.
+fn requeue_unsent_damage(
+    client: &mut super::client::ClientState,
+    full_sync_pane: Option<u64>,
+    force_scrollback_replace: bool,
+    delta: Option<DeltaDamage>,
+) {
+    if let Some(pid) = full_sync_pane {
+        let damage = client.damage.entry(pid).or_default();
+        if force_scrollback_replace {
+            damage.mark_full_with_scrollback_replace();
+        } else {
+            damage.mark_full();
+        }
+    }
+    if let Some((pid, regions)) = delta {
+        let damage = client.damage.entry(pid).or_default();
+        damage.merge_ranges(&regions);
+        damage.cursor_dirty = true;
+    }
+    client.want_resume();
 }
 
 /// Build a scrollback-only FullPaneSync (rows=0, cells=[]).
@@ -784,34 +886,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn coalesced_frame_flushes_latest_generation_without_another_notification() {
         use super::run_tick_loop;
-        use crate::daemon::{client::ClientState, server::Server, session::Session};
+        use crate::daemon::{client::CONTROL_RESERVE, server::Server, session::Session};
         use loom_protocol::codec::{self, Frame};
         use loom_term::pane::{Pane, TerminalColors};
-        use std::collections::HashMap;
-        use tokio::sync::{Mutex, mpsc};
+        use tokio::sync::Mutex;
 
         let colors = TerminalColors::default();
         let pane = Pane::new_with_opts(1, 8, 3, "/bin/sh", Some("exec cat"), None).unwrap();
         let mut session = Session::new("frame-pacing-test", "/bin/sh", 0.0, colors.clone());
         session.last_title.insert(1, String::new());
         session.panes.insert(1, pane);
-        let (tx, mut rx) = mpsc::channel(16);
-        let mut client = ClientState {
-            id: 1,
-            tx,
-            damage: HashMap::new(),
-            last_acked_generation: 0,
-            max_input_seq: HashMap::new(),
-            received_input_seq: HashMap::new(),
-            history_sent: HashMap::new(),
-            send_failures: 0,
-            cell_width: 8.0,
-            cell_height: 16.0,
-            viewport_width: 64.0,
-            viewport_height: 48.0,
-            session_name: session.session_name.clone(),
-            last_sent_cursor: HashMap::new(),
-        };
+        // Leave room for data above the writer's reserved control capacity.
+        let (mut client, mut rx) = bare_client(&session.session_name, CONTROL_RESERVE + 1);
         client.damage.entry(1).or_default().mark_full();
         let mut server = Server::new("/bin/sh", 0.0, colors);
         server.session_config.restore_agents = false;
@@ -829,7 +915,10 @@ mod tests {
             interval,
         ));
         notify.notify_one();
-        let first = rx.recv().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("no initial frame")
+            .unwrap();
         assert!(matches!(
             codec::read_frame(&mut first.as_ref()).await.unwrap(),
             Frame::FullPaneSync(_)
@@ -874,6 +963,154 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(30));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(rx.try_recv().is_err(), "idle loop kept sending frames");
+        task.abort();
+        let _ = task.await;
+    }
+
+    fn bare_client(
+        session_name: &str,
+        cap: usize,
+    ) -> (
+        crate::daemon::client::ClientState,
+        tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(cap);
+        (
+            crate::daemon::client::ClientState {
+                id: 1,
+                tx,
+                damage: Default::default(),
+                last_acked_generation: 0,
+                max_input_seq: Default::default(),
+                received_input_seq: Default::default(),
+                history_sent: Default::default(),
+                send_failures: 0,
+                cell_width: 8.0,
+                cell_height: 16.0,
+                viewport_width: 64.0,
+                viewport_height: 48.0,
+                session_name: session_name.to_string(),
+                last_sent_cursor: Default::default(),
+                flow: Default::default(),
+                stall: Default::default(),
+                flow_acked: None,
+                peer_version: loom_protocol::codec::MIN_RUN_VERSION,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn unsent_cell_delta_damage_is_remerged_not_lost() {
+        let (mut client, _rx) = bare_client("s", 4);
+        client
+            .damage
+            .entry(7)
+            .or_default()
+            .merge_ranges(&[(2, 5, 9)]);
+        super::requeue_unsent_damage(
+            &mut client,
+            None,
+            false,
+            Some((7, vec![(1, 0, 3), (2, 1, 4)])),
+        );
+        let acc = &client.damage[&7];
+        assert!(!acc.full);
+        assert!(acc.cursor_dirty);
+        assert_eq!(acc.line_damage[&1], (0, 3));
+        assert_eq!(acc.line_damage[&2], (1, 9));
+        assert!(
+            client
+                .flow
+                .resume_wanted
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn unsent_full_sync_is_remarked_full() {
+        let (mut client, _rx) = bare_client("s", 4);
+        super::requeue_unsent_damage(&mut client, Some(3), true, None);
+        let acc = &client.damage[&3];
+        assert!(acc.full && acc.replace_scrollback);
+    }
+
+    /// A congested client gets no frames; its damage stays in the
+    /// accumulator and goes out as one frame once the writer drains.
+    #[tokio::test(start_paused = true)]
+    async fn congested_client_is_coalesced_then_resumed_by_writer_drain() {
+        use super::run_tick_loop;
+        use crate::daemon::client::DATA_HIGH_WATER;
+        use crate::daemon::{server::Server, session::Session};
+        use loom_term::pane::{Pane, TerminalColors};
+        use std::sync::atomic::Ordering;
+        use tokio::sync::Mutex;
+
+        #[cfg(unix)]
+        let pane = Pane::new_with_opts(1, 8, 3, "/bin/sh", Some("exec cat"), None).unwrap();
+        #[cfg(windows)]
+        let pane = Pane::new_with_opts(1, 8, 3, "cmd.exe", None, None).unwrap();
+        let colors = TerminalColors::default();
+        let mut session = Session::new("coalesce-test", "sh", 0.0, colors.clone());
+        session.last_title.insert(1, String::new());
+        session.panes.insert(1, pane);
+        let (client, mut rx) = bare_client(&session.session_name, 256);
+        let flow = client.flow.clone();
+        // Pretend 64 KiB+ is already queued towards a slow transport.
+        flow.queued.store(DATA_HIGH_WATER + 1, Ordering::Release);
+        let mut server = Server::new("sh", 0.0, colors);
+        server.session_config.restore_agents = false;
+        server
+            .sessions
+            .insert(session.session_name.clone(), session);
+        server.clients.insert(1, client);
+        let state = Arc::new(Mutex::new(server));
+        let notify = Arc::new(Notify::new());
+        let task = tokio::spawn(run_tick_loop(
+            state.clone(),
+            Arc::new(Notify::new()),
+            notify.clone(),
+            Duration::from_millis(8),
+        ));
+
+        for line in 0..3u16 {
+            {
+                let mut s = state.lock().await;
+                s.clients
+                    .get_mut(&1)
+                    .unwrap()
+                    .damage
+                    .entry(1)
+                    .or_default()
+                    .merge_ranges(&[(line, 0, 4)]);
+            }
+            notify.notify_one();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(rx.try_recv().is_err(), "congested client was sent a frame");
+        {
+            let s = state.lock().await;
+            let acc = &s.clients[&1].damage[&1];
+            assert!(
+                acc.full || acc.line_damage.len() >= 3,
+                "damage must stay coalesced in the accumulator"
+            );
+        }
+        assert!(flow.resume_wanted.load(Ordering::Acquire));
+
+        // The writer drains below low water and wakes the tick loop.
+        if flow.on_flushed(DATA_HIGH_WATER + 1) {
+            notify.notify_one();
+        }
+        let frame = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("resumed frame")
+            .unwrap();
+        assert!(!frame.is_empty());
+        assert!(
+            state.lock().await.clients.contains_key(&1),
+            "slow client must not be dropped"
+        );
         task.abort();
         let _ = task.await;
     }

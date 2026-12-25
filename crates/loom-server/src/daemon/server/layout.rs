@@ -120,6 +120,9 @@ impl Server {
                 }
             }
             ClientMessage::ClosePane { pane_id } => {
+                // A run pane goes to its run (ends as PaneClosed) before the
+                // layout drops it.
+                self.detach_run_pane(session_name, pane_id);
                 self.with_session(session_name, |session, clients| {
                     Self::close_pane_and_sync_layout(
                         session,

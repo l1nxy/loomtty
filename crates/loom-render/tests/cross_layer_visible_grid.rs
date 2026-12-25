@@ -110,7 +110,11 @@ fn protocol_client_render_visible_grid_invariants_stay_aligned() {
         "protocol grapheme extras (combined-buffer index 2) should land on scrollback cell 2"
     );
 
-    let config = LoomConfig::default();
+    let mut config = LoomConfig::default();
+    // Match the scalable face used by the terminal geometry unit tests.
+    if cfg!(target_os = "linux") {
+        config.font.family = "DejaVu Sans Mono".into();
+    }
     let shaper = TextShaper::new(&config.font.family);
     let mut atlas = GlyphCache::new(&FontInitParams {
         font_size_pt: config.font.size,

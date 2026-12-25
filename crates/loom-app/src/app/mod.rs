@@ -92,6 +92,8 @@ pub struct AppModel {
 
     pub background_slots: HashMap<String, ConnectionSlot>,
     pub active_slot_id: String,
+    /// Local session to offer after restoring a remote tab, until first attach.
+    pub local_session_hint: Option<String>,
 
     pub remote_config: Option<RemoteConnectionConfig>,
     pub remote_query_rx: Option<Receiver<RemoteQueryResult>>,
@@ -205,6 +207,7 @@ impl AppModel {
             hovered_link: None,
             background_slots: HashMap::new(),
             active_slot_id: "local".to_string(),
+            local_session_hint: None,
             remote_config: None,
             remote_query_rx: None,
             pending_auto_connect: None,
@@ -294,6 +297,14 @@ impl AppModel {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(path, &self.session_name);
+    }
+
+    /// A tab can start on a remote without ever opening a local connection.
+    pub fn set_connection_target(&mut self, remote: Option<RemoteConnectionConfig>) {
+        self.active_slot_id = remote
+            .as_ref()
+            .map_or_else(|| "local".into(), RemoteConnectionConfig::slot_id);
+        self.remote_config = remote;
     }
 
     pub fn mark_disconnected_for_reconnect(&mut self, reason: DisconnectReason) {

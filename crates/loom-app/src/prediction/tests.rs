@@ -65,7 +65,9 @@ fn never_mode_skips() {
 }
 
 #[test]
-fn force_visible_backspace_displays_even_when_prediction_disabled() {
+fn force_visible_backspace_without_edit_start_skips_in_normal_screen() {
+    // "AB" was not typed in this edit run (it may be the prompt): with no
+    // anchor there is no known boundary, so the Backspace is not predicted.
     let mut engine = PredictionEngine::new(PredictionMode::Never, 0, false);
     let mut grid = make_grid_at(80, 24, 2, 0);
     grid.viewport[0].set_ch('A');
@@ -73,8 +75,73 @@ fn force_visible_backspace_displays_even_when_prediction_disabled() {
 
     engine.new_user_input_force_visible(1, &[0x7F], &grid, 1);
 
-    assert_eq!(engine.get_overlay_cursor(1), Some((0, 1)));
-    assert_eq!(engine.get_overlay_cell(1, 0, 1).unwrap().ch(), ' ');
+    assert!(!engine.has_overlay(1));
+    assert_eq!(engine.get_overlay_cursor(1), None);
+    assert_eq!(engine.get_overlay_cell(1, 0, 1), None);
+}
+
+#[test]
+fn held_backspace_at_untouched_prompt_never_erases_prompt() {
+    // Regression: holding Backspace at a fresh prompt walked the predicted
+    // erase through the prompt and up into earlier rows. The shell drops
+    // these keys without PTY output, so echo_ack never advanced and the
+    // ghost erase stayed until the 8s expiry.
+    for mode in [
+        PredictionMode::Never,
+        PredictionMode::Adaptive,
+        PredictionMode::Always,
+    ] {
+        let mut engine = PredictionEngine::new(mode, 0, false);
+        let mut grid = make_grid_at(10, 3, 4, 1);
+        for (i, ch) in "C:\\>".chars().enumerate() {
+            grid.viewport[10 + i].set_ch(ch);
+        }
+        grid.viewport[0].set_ch('x');
+        for seq in 1..=20 {
+            engine.new_user_input_force_visible(1, &[0x7F], &grid, seq);
+            // Receipt-only frames, as the server sends when the shell
+            // silently drops the key.
+            engine.on_server_sync(1, &grid, seq, 0);
+        }
+        assert_eq!(engine.get_overlay_cursor(1), None, "{mode:?}");
+        for row in 0..3 {
+            for col in 0..10 {
+                assert_eq!(engine.get_overlay_cell(1, row, col), None, "{mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn backspace_after_expired_edit_run_is_not_predicted() {
+    let mut engine = PredictionEngine::new(PredictionMode::Never, 0, false);
+    let mut grid = make_grid_at(80, 24, 5, 0);
+    grid.viewport[4].set_ch('>');
+    engine.new_user_input_track_hidden(1, b"AB", &grid, 1);
+
+    let deadline = engine.next_expiry().unwrap();
+    assert_eq!(engine.expire_predictions(deadline), vec![1]);
+
+    engine.new_user_input_force_visible(1, &[0x7F], &grid, 2);
+    engine.new_user_input_force_visible(1, &[0x7F], &grid, 3);
+    engine.new_user_input_force_visible(1, &[0x7F], &grid, 4);
+    assert_eq!(engine.get_overlay_cursor(1), None);
+    assert_eq!(engine.get_overlay_cell(1, 0, 4), None);
+}
+
+#[test]
+fn never_mode_navigation_key_ends_hidden_edit_run() {
+    // The hidden track cannot follow Left/Home/Tab/history recall, so a
+    // following Backspace must not be predicted from the stale cursor.
+    for key in [&b"\x1b[D"[..], b"\x1b[A", b"\x1b[H", b"\t"] {
+        let mut engine = PredictionEngine::new(PredictionMode::Never, 0, false);
+        let grid = make_grid_at(80, 24, 5, 0);
+        engine.new_user_input_track_hidden(1, b"ABC", &grid, 1);
+        engine.new_user_input_with_min_ack(1, key, &grid, 2);
+        assert!(!engine.has_overlay(1), "{key:?}");
+        engine.new_user_input_force_visible(1, &[0x7F], &grid, 3);
+        assert_eq!(engine.get_overlay_cursor(1), None, "{key:?}");
+    }
 }
 
 #[test]
@@ -180,11 +247,14 @@ fn hidden_edit_start_clears_on_enter_in_never_mode() {
 
     engine.new_user_input_with_min_ack(1, b"\r", &server_grid, 2);
 
+    // Enter ended the edit run: the next prompt's 'X' was not typed by the
+    // user, so a Backspace there must not be predicted (no erase drawn).
     let mut next_prompt_grid = make_grid_at(80, 24, 2, 0);
     next_prompt_grid.viewport[1].set_ch('X');
     engine.new_user_input_force_visible(1, &[0x7F], &next_prompt_grid, 3);
 
-    assert_eq!(engine.get_overlay_cursor(1), Some((0, 1)));
+    assert_eq!(engine.get_overlay_cursor(1), None);
+    assert_eq!(engine.get_overlay_cell(1, 0, 1), None);
 }
 
 #[test]
@@ -349,7 +419,14 @@ fn hidden_space_tracking_keeps_cursor_after_early_echo_ack() {
 
     engine.new_user_input_force_visible(1, &[0x7F], &stale_server_grid, 2);
 
-    assert_eq!(engine.get_overlay_cursor(1), Some((0, 0)));
+    // The Backspace must never walk left of column 0 / the prompt: either
+    // the anchored track keeps it at (0, 0) or, with the run ended, it is
+    // not predicted at all.
+    assert!(
+        engine
+            .get_overlay_cursor(1)
+            .is_none_or(|cursor| cursor == (0, 0))
+    );
 }
 
 #[test]

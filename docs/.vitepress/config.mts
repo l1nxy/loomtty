@@ -71,6 +71,8 @@ export default defineConfig({
             { text: 'Theming', link: '/guide/theming' },
             { text: 'Shell Integration', link: '/guide/shell-integration' },
             { text: 'Remote & Predictive Echo', link: '/guide/remote-attach' },
+            { text: 'Peer Mailboxes', link: '/guide/peer-mailbox' },
+            { text: 'Running Commands', link: '/guide/run' },
             { text: 'Web UI', link: '/guide/web-ui' },
             { text: 'System Tray', link: '/guide/system-tray' },
           ],

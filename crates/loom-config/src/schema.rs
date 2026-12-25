@@ -1,5 +1,7 @@
 //! Configuration schema: all struct/enum definitions and their defaults.
 
+use std::collections::BTreeMap;
+
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +38,7 @@ pub struct LoomConfig {
     pub layout: LayoutConfig,
     #[garde(skip)]
     pub gesture: GestureConfig,
-    #[garde(skip)]
+    #[garde(dive)]
     pub remote: RemoteConfig,
     #[garde(skip)]
     pub session: SessionConfig,
@@ -46,6 +48,10 @@ pub struct LoomConfig {
     pub prediction: PredictionConfig,
     #[garde(dive)]
     pub web: WebConfig,
+    #[garde(dive)]
+    pub peer: PeerConfig,
+    #[garde(dive)]
+    pub run: RunConfig,
 }
 
 /// Controls when ligatures are applied during shaping.
@@ -972,12 +978,26 @@ impl Default for GestureConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 #[serde(default)]
 pub struct RemoteConfig {
+    /// Server: listen on 127.0.0.1:`port` for SSH-tunnelled clients.
+    #[garde(skip)]
     pub enabled: bool,
+    #[garde(skip)]
     pub port: u16,
+    #[garde(dive)]
     pub hosts: Vec<RemoteHostConfig>,
+    /// Server: the optional encrypted UDP (KCP) data path.
+    #[garde(dive)]
+    pub kcp: KcpServerConfig,
+    /// Client: default transport for remote hosts.
+    #[garde(skip)]
+    pub transport: RemoteTransport,
+    /// Client: how long to try to bring up the UDP path before falling
+    /// back to SSH (`auto`) or failing (`kcp`).
+    #[garde(range(min = 500, max = 30000))]
+    pub kcp_punch_timeout_ms: u64,
 }
 
 impl Default for RemoteConfig {
@@ -986,7 +1006,108 @@ impl Default for RemoteConfig {
             enabled: false,
             port: default_remote_port(),
             hosts: Vec::new(),
+            kcp: KcpServerConfig::default(),
+            transport: RemoteTransport::Auto,
+            kcp_punch_timeout_ms: 3000,
         }
+    }
+}
+
+/// How a client reaches a remote server's data path.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteTransport {
+    /// Try the UDP (KCP) path, fall back to the SSH stream.
+    #[default]
+    Auto,
+    /// UDP (KCP) only; fail if it cannot be established.
+    Kcp,
+    /// The SSH stream only (no upgrade attempt).
+    Ssh,
+}
+
+impl RemoteTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RemoteTransport::Auto => "auto",
+            RemoteTransport::Kcp => "kcp",
+            RemoteTransport::Ssh => "ssh",
+        }
+    }
+}
+
+impl std::str::FromStr for RemoteTransport {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(RemoteTransport::Auto),
+            "kcp" => Ok(RemoteTransport::Kcp),
+            "ssh" => Ok(RemoteTransport::Ssh),
+            other => Err(format!(
+                "unknown transport {other:?} (expected auto, kcp or ssh)"
+            )),
+        }
+    }
+}
+
+/// Server-side `[remote.kcp]`: the encrypted UDP data path. Off by
+/// default — with `enabled = false` no UDP socket is opened and upgrade
+/// requests are answered with "disabled".
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[serde(default)]
+pub struct KcpServerConfig {
+    #[garde(skip)]
+    pub enabled: bool,
+    /// "" = all IPv4 interfaces; otherwise one IPv4 address.
+    #[garde(custom(validate_kcp_bind))]
+    pub bind: String,
+    /// 0 = OS-assigned at server start.
+    #[garde(skip)]
+    pub udp_port: u16,
+    /// Delay before small datagrams are sent a second time; 0 disables.
+    #[garde(range(max = 200))]
+    pub dup_delay_ms: u16,
+    /// Only datagrams with at most this much plaintext are duplicated.
+    #[garde(range(max = 1166))]
+    pub dup_max_bytes: u16,
+}
+
+impl Default for KcpServerConfig {
+    fn default() -> Self {
+        KcpServerConfig {
+            enabled: false,
+            bind: String::new(),
+            udp_port: 0,
+            dup_delay_ms: 15,
+            dup_max_bytes: 300,
+        }
+    }
+}
+
+fn validate_kcp_bind(value: &str, _context: &()) -> garde::Result {
+    if value.is_empty() || value.parse::<std::net::Ipv4Addr>().is_ok() {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "must be empty or an IPv4 address (e.g. \"100.64.0.1\")",
+        ))
+    }
+}
+
+fn validate_udp_host(value: &str, _context: &()) -> garde::Result {
+    // Never passed to a shell or to ssh, but keep it a plain host name or
+    // IP literal so typos fail at load time.
+    let ok = value.is_empty()
+        || (value.len() <= 253
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')));
+    if ok {
+        Ok(())
+    } else {
+        Err(garde::Error::new(
+            "must be empty or a host name / IP address without spaces",
+        ))
     }
 }
 
@@ -998,14 +1119,161 @@ fn default_ssh_port() -> u16 {
 }
 
 /// A configured remote host for the command palette.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 pub struct RemoteHostConfig {
+    #[garde(skip)]
     pub name: String,
+    #[garde(skip)]
     pub host: String,
     #[serde(default = "default_remote_port")]
+    #[garde(skip)]
     pub port: u16,
     #[serde(default = "default_ssh_port")]
+    #[garde(skip)]
     pub ssh_port: u16,
+    /// Per-host transport override (`[remote] transport` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub transport: Option<RemoteTransport>,
+    /// Address to send UDP to when the SSH host name is not reachable
+    /// over UDP (jump hosts, ProxyCommand). Empty = derive from ssh.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[garde(custom(validate_udp_host))]
+    pub udp_host: String,
+    /// `loomtty run --tree` targets on this host, by repository name
+    /// (`[remote.hosts.repos.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[garde(custom(validate_run_repos))]
+    pub repos: BTreeMap<String, RunRepoConfig>,
+}
+
+impl RemoteHostConfig {
+    /// A saved host with default transport settings.
+    pub fn new(name: &str, host: &str, port: u16, ssh_port: u16) -> Self {
+        RemoteHostConfig {
+            name: name.to_string(),
+            host: host.to_string(),
+            port,
+            ssh_port,
+            transport: None,
+            udp_host: String::new(),
+            repos: BTreeMap::new(),
+        }
+    }
+}
+
+/// Where `loomtty run --tree` delivers one repository on a remote host
+/// (`[remote.hosts.repos.<name>]`). Paths are on that host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRepoConfig {
+    /// Any clone of the project on the host; the pushed commit lands in it
+    /// and build directories are its linked worktrees.
+    pub repo: String,
+    /// Parent of the build directories, one per tree name.
+    pub builds: String,
+    /// Extra environment for runs in this repository (applied before the
+    /// command line's `--env`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+fn validate_run_repos(repos: &BTreeMap<String, RunRepoConfig>, _context: &()) -> garde::Result {
+    for (name, repo) in repos {
+        validate_run_repo(name, repo).map_err(garde::Error::new)?;
+    }
+    Ok(())
+}
+
+/// An absolute path on a host of either kind: `/...`, `X:/...`, `X:\...`
+/// or a UNC path `\\...`.
+fn is_absolute_host_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
+}
+
+/// Rules for one `[remote.hosts.repos.<name>]` entry. The paths travel
+/// over ssh into `git` command lines, so they must not look like options
+/// or carry characters that break quoting.
+fn validate_run_repo(name: &str, repo: &RunRepoConfig) -> Result<(), String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(format!(
+            "repos: name {name:?} must be non-empty without control characters"
+        ));
+    }
+    for (field, value) in [("repo", &repo.repo), ("builds", &repo.builds)] {
+        if value.is_empty() {
+            return Err(format!("repos.{name}.{field} cannot be empty"));
+        }
+        if value.starts_with('-') {
+            return Err(format!("repos.{name}.{field} cannot start with '-'"));
+        }
+        if value.contains(['\n', '\r', '\0', '\'']) {
+            return Err(format!(
+                "repos.{name}.{field} cannot contain a newline, NUL or single quote"
+            ));
+        }
+        // The server refuses anything else, but only after the push; git
+        // would resolve a relative or `~` path against the remote home.
+        if !is_absolute_host_path(value) {
+            return Err(format!(
+                "repos.{name}.{field} must be an absolute path on the host \
+                 (such as /srv/proj or D:/proj), got {value:?}"
+            ));
+        }
+    }
+    for (key, value) in &repo.env {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err(format!(
+                "repos.{name}.env: variable name {key:?} must be non-empty without '=' or NUL"
+            ));
+        }
+        if value.contains('\0') {
+            return Err(format!("repos.{name}.env.{key} cannot contain NUL"));
+        }
+    }
+    Ok(())
+}
+
+// ── Runs (`loomtty run`) ───────────────────────────────────────────
+
+/// `[run]`: where `loomtty run` panes open and how long their records are
+/// kept (server side), and whether remote hosts are reached through the
+/// connection pool (command line).
+#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[serde(default)]
+pub struct RunConfig {
+    /// Session for run panes when the request names none. Created on
+    /// demand as a temporary session.
+    #[garde(custom(validate_run_session))]
+    pub session: String,
+    /// Days to keep finished runs' logs and records.
+    #[garde(range(min = 1))]
+    pub keep_days: u32,
+    /// Command line: reach remote hosts (`run`, `runs`, `peer`) through
+    /// the local server's connection pool, which keeps ssh connections
+    /// open between commands. Without a local server (0.5.0 or newer)
+    /// they connect directly, as they do when this is off.
+    #[garde(skip)]
+    pub pool: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        RunConfig {
+            session: loom_session::run::DEFAULT_RUN_SESSION.to_string(),
+            keep_days: loom_session::run::DEFAULT_RUN_KEEP_DAYS,
+            pool: true,
+        }
+    }
+}
+
+fn validate_run_session(value: &str, _context: &()) -> garde::Result {
+    loom_session::names::validate_name(value).map_err(garde::Error::new)
 }
 
 // ── Session restore ─────────────────────────────────────────────────
@@ -1044,6 +1312,26 @@ impl Default for ServerConfig {
             idle_timeout_secs: 300,
         }
     }
+}
+
+// ── Peer mailboxes (`loomtty peer`) ────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate)]
+#[serde(default)]
+pub struct PeerConfig {
+    /// This machine's name in peer addresses (`host:name`); other
+    /// machines reach it under the same name in their `[[remote.hosts]]`.
+    /// Empty = unset: local mailboxes still work, sending to another
+    /// machine is refused because the recipient could not reply.
+    #[garde(custom(validate_peer_host))]
+    pub host: String,
+}
+
+fn validate_peer_host(value: &str, _context: &()) -> garde::Result {
+    if value.is_empty() {
+        return Ok(());
+    }
+    loom_session::names::validate_peer_name(value).map_err(garde::Error::new)
 }
 
 // ── Input prediction (Mosh-style speculative echo) ────────────────
